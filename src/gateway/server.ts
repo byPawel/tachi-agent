@@ -6,6 +6,7 @@ import type { GatewayEvent } from "./types.js";
 import { RunRegistry } from "./registry.js";
 import { parseBearer, resolveTenant } from "./auth.js";
 import { formatSse, SSE_HEADERS } from "./sse.js";
+import { corsHeadersFor, parseCorsOrigins, CORS_MAX_AGE_SECONDS } from "./cors.js";
 import type { RunEventLog } from "../daemon/eventlog.js";
 import type { TaskQueue } from "../daemon/queue.js";
 
@@ -32,8 +33,14 @@ export interface GatewayOptions {
    * populates `controls.collect` so the daemon's GC timer can sweep the run registry.
    */
   controls?: GatewayControls;
-  /** Token config source. Defaults to process.env. */
-  env?: { GATEWAY_TOKENS?: string; GATEWAY_TOKEN?: string };
+  /** Token + CORS config source. Defaults to process.env. */
+  env?: { GATEWAY_TOKENS?: string; GATEWAY_TOKEN?: string; GATEWAY_CORS_ORIGINS?: string };
+  /**
+   * Browser origins allowed to call the gateway (CORS). Overrides
+   * `env.GATEWAY_CORS_ORIGINS`. Empty/absent = no CORS headers at all (default),
+   * which is what every non-browser client has always seen.
+   */
+  corsOrigins?: string[];
   /** Request body cap in bytes (413 past this). Default 64 KiB. */
   maxBodyBytes?: number;
   /** Task string cap in characters (400 past this). Default 32 KiB. */
@@ -63,10 +70,18 @@ class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
 
-function json(res: http.ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, { "Content-Type": "application/json" });
+function writeJson(res: http.ServerResponse, status: number, body: unknown, extra?: Record<string, string> | null): void {
+  res.writeHead(status, { "Content-Type": "application/json", ...(extra ?? {}) });
   res.end(JSON.stringify(body));
 }
+
+/** Only the SSE route may authenticate via `?token=`: EventSource cannot set headers. */
+function isSseRoute(method: string | undefined, parts: string[]): boolean {
+  return method === "GET" && parts.length === 3 && parts[0] === "runs" && parts[2] === "events";
+}
+
+const TASK_PREVIEW_CHARS = 200;
+const LIST_MAX = 200;
 
 /** Read a JSON body with a hard byte cap (throws HttpError 413 if exceeded). */
 async function readJson(req: http.IncomingMessage, cap: number): Promise<Record<string, unknown>> {
@@ -94,16 +109,45 @@ export function createGatewayServer(
   const controls = opts.controls;
   const maxBodyBytes = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const maxTaskChars = opts.maxTaskChars ?? DEFAULT_MAX_TASK_CHARS;
+  const corsOrigins = opts.corsOrigins ?? parseCorsOrigins(env.GATEWAY_CORS_ORIGINS);
+  const now = opts.now ?? Date.now;
   // Expose the registry's TTL/GC sweep to the daemon (drives periodic memory reclaim).
   if (controls) controls.collect = (ttlMs: number) => registry.collect(ttlMs);
 
   return http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://localhost");
+    const parts = url.pathname.split("/").filter(Boolean); // e.g. ["runs", "<id>", "events"]
+    // CORS headers for this request's origin (null unless the origin is allow-listed).
+    const cors = corsHeadersFor(req.headers.origin, corsOrigins);
+    const json = (r: http.ServerResponse, status: number, body: unknown) => writeJson(r, status, body, cors);
     try {
-      const tenant = resolveTenant(parseBearer(req.headers.authorization), env);
+      // Preflight carries no Authorization by design, so it is answered before auth.
+      // An unlisted origin gets a bare 204 with no CORS headers: the browser blocks it.
+      if (req.method === "OPTIONS") {
+        res.writeHead(204, cors ? { ...cors, "Access-Control-Max-Age": String(CORS_MAX_AGE_SECONDS) } : {});
+        return void res.end();
+      }
+
+      let token = parseBearer(req.headers.authorization);
+      if (token === null && isSseRoute(req.method, parts)) token = url.searchParams.get("token");
+      const tenant = resolveTenant(token, env);
       if (!tenant) return json(res, 401, { error: "unauthorized" });
 
-      const url = new URL(req.url ?? "/", "http://localhost");
-      const parts = url.pathname.split("/").filter(Boolean); // e.g. ["runs", "<id>", "events"]
+      // GET /runs  → the tenant's runs, newest first (lets a browser recover after a reload)
+      if (req.method === "GET" && parts.length === 1 && parts[0] === "runs") {
+        const runs = registry.list(tenant.tenant)
+          .sort((a, b) => b.createdAt - a.createdAt)
+          .slice(0, LIST_MAX)
+          .map((r) => ({
+            run_id: r.id,
+            status: r.status,
+            task: r.task.length > TASK_PREVIEW_CHARS ? r.task.slice(0, TASK_PREVIEW_CHARS) + "…" : r.task,
+            created_at: r.createdAt,
+            last_activity: r.lastActivity,
+            seq: r.nextSeq,
+          }));
+        return json(res, 200, { runs });
+      }
 
       // POST /runs
       if (req.method === "POST" && parts.length === 1 && parts[0] === "runs") {
@@ -240,7 +284,7 @@ export function createGatewayServer(
             return json(res, 409, { error: "event history gap", min_available: minSeq });
           }
 
-          res.writeHead(200, SSE_HEADERS);
+          res.writeHead(200, { ...SSE_HEADERS, ...(cors ?? {}) });
           registry.incRef(record.id); // a live SSE sink — refcount guards GC + drain
           controls?.sinks.add(res);   // track for drain-time shutdown broadcast
 
@@ -250,10 +294,10 @@ export function createGatewayServer(
           let live = false;
           let closed = false;
           let lastWritten = lastEventId;
-          const pending: Array<{ event: GatewayEvent; seq: number }> = [];
-          const write = (e: GatewayEvent, seq: number): boolean => {
+          const pending: Array<{ event: GatewayEvent; seq: number; ts: number }> = [];
+          const write = (e: GatewayEvent, seq: number, ts: number): boolean => {
             try {
-              res.write(formatSse(e, seq));
+              res.write(formatSse(e, seq, ts));
               lastWritten = seq;
               if (e.type === "final" || e.type === "error") { cleanup(); res.end(); return false; }
               return true;
@@ -265,7 +309,7 @@ export function createGatewayServer(
           const heartbeat = setInterval(() => {
             try {
               const cur = registry.maxSeq(record.id);
-              res.write(cur > 0 ? formatSse({ type: "heartbeat" }, cur) : formatSse({ type: "heartbeat" }));
+              res.write(cur > 0 ? formatSse({ type: "heartbeat" }, cur, now()) : formatSse({ type: "heartbeat" }, undefined, now()));
             } catch { cleanup(); res.end(); }
           }, heartbeatMs);
           const cleanup = () => {
@@ -276,18 +320,18 @@ export function createGatewayServer(
             registry.decRef(record.id);
             controls?.sinks.delete(res);
           };
-          const unsub = registry.subscribe(record.id, (e, seq) => {
-            if (!live) { pending.push({ event: e, seq }); return; }
-            write(e, seq);
+          const unsub = registry.subscribe(record.id, (e, seq, ts) => {
+            if (!live) { pending.push({ event: e, seq, ts }); return; }
+            write(e, seq, ts);
           });
           req.on("close", cleanup);
 
           // Replay buffered events strictly after the resume point, in seq order.
-          for (const { seq, event } of registry.eventsAfter(record.id, lastEventId)) {
-            if (!write(event, seq)) return; // settled mid-replay → done
+          for (const { seq, ts, event } of registry.eventsAfter(record.id, lastEventId)) {
+            if (!write(event, seq, ts)) return; // settled mid-replay → done
           }
           // Flush anything that arrived during replay (seq beyond what we just wrote), then go live.
-          for (const p of pending) if (p.seq > lastWritten) { if (!write(p.event, p.seq)) return; }
+          for (const p of pending) if (p.seq > lastWritten) { if (!write(p.event, p.seq, p.ts)) return; }
           live = true;
 
           // A run that already finished (and emitted no live tail) gets its buffered
@@ -296,9 +340,21 @@ export function createGatewayServer(
           return;
         }
 
-        // GET /runs/:id  → state
+        // GET /runs/:id  → state (+ enough metadata for a UI to render a run card without the stream)
         if (req.method === "GET" && parts.length === 2) {
-          return json(res, 200, { run_id: record.id, status: record.status, result: record.result?.answer, error: record.error });
+          return json(res, 200, {
+            run_id: record.id,
+            status: record.status,
+            result: record.result?.answer,
+            error: record.error,
+            task: record.task,
+            created_at: record.createdAt,
+            last_activity: record.lastActivity,
+            seq: record.nextSeq,
+            iterations: record.result?.iterations,
+            tool_calls: record.result?.toolCalls?.length,
+            halted_by: record.result?.haltedBy,
+          });
         }
 
         // DELETE /runs/:id  → cancel

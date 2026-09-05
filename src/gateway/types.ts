@@ -13,6 +13,8 @@ export type GatewayEvent =
 export interface SeqEvent {
   /** Monotonic per-run sequence (1-based, never reused). Becomes the SSE `id:`. */
   seq: number;
+  /** Epoch ms when the event was appended (registry clock). Rides inside the SSE `data` as `ts`. */
+  ts: number;
   event: GatewayEvent;
 }
 
@@ -21,6 +23,8 @@ export interface RunRecord {
   tenant: string;
   task: string;
   status: RunStatus;
+  /** Epoch ms when the run was created (registry clock). */
+  createdAt: number;
   /**
    * Bounded ring buffer of the most-recent events, each tagged with a durable
    * monotonic `seq` (the SSE `id:`). Older entries are evicted past the cap;

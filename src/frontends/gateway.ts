@@ -5,8 +5,11 @@
  * Builds the runtime ONCE (singleton) and shares it across all runs.
  */
 import { buildAgentFromEnv } from "../runtime.js";
-import { createGatewayServer } from "../gateway/server.js";
+import { createGatewayServer, type GatewayControls } from "../gateway/server.js";
 import { loadUserEnv } from "../env-bootstrap.js";
+
+/** Finished, unattached runs are evicted from memory after this idle time (ms). Same default as the daemon. */
+const DEFAULT_SESSION_TTL_MS = 10 * 60_000;
 
 async function main(): Promise<void> {
   await loadUserEnv(); // ~/.tachi/.env as defaults — real env vars win
@@ -16,13 +19,24 @@ async function main(): Promise<void> {
   }
   const runtime = await buildAgentFromEnv(); // singleton — reused across requests
   const port = Number(process.env.GATEWAY_PORT) || 8787;
-  const server = createGatewayServer(runtime, { timeoutMs: 120_000 });
+  // Control surface so the plain binary also sweeps its run registry: without it,
+  // finished runs (and their event ring buffers) accumulated until restart.
+  const controls: GatewayControls = { draining: false, sinks: new Set() };
+  const server = createGatewayServer(runtime, { timeoutMs: 120_000, controls });
+  const ttlMs = Number(process.env.TACHI_SESSION_TTL_MS) || DEFAULT_SESSION_TTL_MS;
+  const sweep = setInterval(() => { controls.collect?.(ttlMs); }, Math.min(ttlMs, 60_000));
+  sweep.unref();
 
-  const shutdown = () => server.close(async () => { await runtime.close(); process.exit(0); });
+  const shutdown = () => {
+    controls.draining = true; // 503 new runs while we close
+    clearInterval(sweep);
+    server.close(async () => { await runtime.close(); process.exit(0); });
+  };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 
-  server.listen(port, () => console.error(`tachi-agent gateway on :${port} · ${runtime.toolCount} tools`));
+  const cors = process.env.GATEWAY_CORS_ORIGINS ? ` · cors ${process.env.GATEWAY_CORS_ORIGINS}` : "";
+  server.listen(port, () => console.error(`tachi-agent gateway on :${port} · ${runtime.toolCount} tools${cors}`));
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });
