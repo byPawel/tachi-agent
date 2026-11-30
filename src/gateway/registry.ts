@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import type { GatewayEvent, RunRecord, RunStatus, SeqEvent } from "./types.js";
 import type { RunResult } from "../types.js";
 
-/** Subscriber callback — receives the event plus its durable monotonic `seq`. */
-type Subscriber = (event: GatewayEvent, seq: number) => void;
+/** Subscriber callback — receives the event, its durable monotonic `seq`, and its append timestamp (epoch ms). */
+type Subscriber = (event: GatewayEvent, seq: number, ts: number) => void;
 
 /** Default ring-buffer cap per run (Last-Event-ID can replay this many events back). */
 const DEFAULT_BUFFER_MAX = 10_000;
@@ -32,14 +32,16 @@ export class RunRegistry {
   }
 
   create(tenant: string, task: string): RunRecord {
+    const now = this.now();
     const record: RunRecord = {
       id: randomUUID(),
       tenant,
       task,
       status: "running",
+      createdAt: now,
       events: [],
       nextSeq: 0,
-      lastActivity: this.now(),
+      lastActivity: now,
       controller: new AbortController(),
     };
     this.runs.set(record.id, record);
@@ -64,11 +66,12 @@ export class RunRegistry {
     const record = this.runs.get(id);
     if (!record) return 0;
     const seq = ++record.nextSeq;
-    record.events.push({ seq, event });
+    const ts = this.now();
+    record.events.push({ seq, ts, event });
     if (record.events.length > this.bufferMax) record.events.shift(); // evict oldest
-    record.lastActivity = this.now();
+    record.lastActivity = ts;
     const set = this.subs.get(id);
-    if (set) for (const cb of set) cb(event, seq);
+    if (set) for (const cb of set) cb(event, seq, ts);
     return seq;
   }
 

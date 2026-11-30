@@ -544,11 +544,14 @@ npm run build && node dist/frontends/gateway.js
 | Method & path | Purpose |
 |---|---|
 | `POST /runs` `{task, maxIterations?, driver?, systemPrompt?, allowTools?, history?}` | start a run → `202 {run_id}` (`history` = up to 40 `{role: "user"\|"assistant", content}` turns, ≤ 32 KiB — chat continuity) |
-| `GET /runs/:id` | run state + final result |
-| `GET /runs/:id/events` | **SSE** stream: `step` / `assistant` / `tool-result` / `final` / `error` / `heartbeat` |
+| `GET /runs` | the tenant's runs, newest first (`run_id`, `status`, `task`, `created_at`, `last_activity`, `seq`) — lets a UI recover after a reload |
+| `GET /runs/:id` | run state + final result (+ `task`, `created_at`, `seq`, `iterations`, `tool_calls`, `halted_by`) |
+| `GET /runs/:id/events` | **SSE** stream: `step` / `assistant` / `tool-result` / `cost` / `final` / `error` / `heartbeat`. Every `data` payload carries `ts` (epoch ms). Accepts `?token=<bearer>` in place of the header, since `EventSource` cannot set one — this is the only route that does. |
 | `DELETE /runs/:id` | cancel (cooperative abort) |
 
 All requests require `Authorization: Bearer <token>`; run ids are namespaced per tenant. The async-job + SSE shape is resilient to disconnects, with resumable replay via `Last-Event-ID`. Keep the model local even when the gateway is hosted, and put rate-limits and quotas at this boundary.
+
+**Browser clients.** Set `GATEWAY_CORS_ORIGINS="http://localhost:5173"` (comma-separated; `*` for any) and the gateway answers `OPTIONS` preflights before auth and echoes the allowed origin on every response, including the SSE stream. Unset, no CORS header is ever sent, which is what every non-browser client has always seen.
 
 ### OpenClaw bridge
 
@@ -742,6 +745,7 @@ All configuration is via environment variables (e.g. in `.env`, loaded with `nod
 |---|---|---|
 | `GATEWAY_TOKEN` / `GATEWAY_TOKENS` | required | Bearer auth (single token, or `name:token` pairs for tenants). Daemon refuses to start without one. |
 | `GATEWAY_PORT` | `8787` | Gateway listen port (`tachi-agent-gateway`). |
+| `GATEWAY_CORS_ORIGINS` | unset | Comma-separated browser origins allowed to call the gateway (CORS); `*` allows any. Unset = no CORS headers. |
 | `TACHI_DAEMON_URL` | unset | When set, thin clients (cli/repl/telegram/slack) attach to the daemon instead of building a local runtime. |
 | `TACHI_DAEMON_PORT` | `8787` | Daemon listen port. |
 | `TACHI_SESSION_TTL_MS` | `600000` | Idle TTL before an unattached finished run is GC'd. |
