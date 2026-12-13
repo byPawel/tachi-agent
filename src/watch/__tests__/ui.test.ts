@@ -86,6 +86,23 @@ describe("tachibot-only pane", () => {
     expect(run({ tool: "Bash" }, "ok\n\n[models: gemini-4-carbon]").answered).toBeUndefined();
   });
 
+  it("a call row shows the model and the tool that was called, the tool whole or not at all", async () => {
+    const { rowLabels } = await import("../ui.js");
+    const { applyEvent, EMPTY } = await import("../store.js");
+    const call = (models?: string[]) => {
+      let st = applyEvent(EMPTY, { source: "claude", kind: "tool", text: "call", ts: 1000, id: "tu1", via: "tachibot", tool: "gemini_brainstorm", input: "Name three labels" });
+      st = applyEvent(st, { source: "claude", kind: "tool-ok", text: "ok", ts: 2000, id: "tu1", output: "ok", outputFull: "ok", models });
+      return groupItems(st.cards)[0];
+    };
+    const known = call(["gemini-4-carbon"]);
+    expect(rowLabels(known, 60)).toEqual({ name: "gemini-4-carbon", tool: "gemini_brainstorm", hint: "Name three labels" });
+    // the tool comes before the input's first words when both do not fit
+    expect(rowLabels(known, 22)).toEqual({ name: "gemini-4-carbon", tool: "gemini_brainstorm", hint: "" });
+    expect(rowLabels(known, 12)).toEqual({ name: "gemini-4-carbon", tool: "", hint: "Name three" });
+    // no model known: the tool is the name, not repeated beside itself
+    expect(rowLabels(call(), 60)).toEqual({ name: "gemini_brainstorm", tool: "", hint: "Name three labels" });
+  });
+
   it("follows the most recently finished call, not a newer running one", () => {
     const items = groupItems([
       card({ key: "a", via: "tachibot", ts: 1000, ms: 9000, status: "ok" }),   // perplexity, done at 10s
