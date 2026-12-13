@@ -52,6 +52,8 @@ export interface WatchEvent {
   spanKind?: "tool" | "model";
   /** Background task id linking a tool-bg call to its later result. */
   taskId?: string;
+  /** tool result: the models tachibot says answered this call (its closing `[models: …]` line) */
+  models?: string[];
   /** usage: tokens the model call spent */
   tokensIn?: number;
   tokensOut?: number;
@@ -139,6 +141,20 @@ function isInjected(text: string): boolean {
 }
 
 /** `<task-notification><task-id>…</task-id><status>…</status>…<result>…</result>` → parts. */
+/**
+ * The models that really answered a tachibot call: tachibot ends a tool result with
+ * `[models: id1, id2]` — after auto-selection and fallbacks, in answer order, whether or
+ * not its trace is on. Only that last line counts, and only when every id is well-formed;
+ * a tachibot from before the line existed has none, and the model is then unknown.
+ */
+export function answeringModels(result: string): string[] | undefined {
+  const last = result.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").trimEnd().split("\n").pop()?.trim() ?? "";
+  const m = /^\[models: ([^\]]+)\]$/.exec(last);
+  if (!m) return undefined;
+  const ids = m[1].split(", ");
+  return ids.every((id) => /^[A-Za-z0-9._:\/~-]{1,100}$/.test(id)) ? ids : undefined;
+}
+
 export function parseTaskNotification(s: string): { taskId: string; ok: boolean; result: string } | undefined {
   if (!s.includes("<task-notification>")) return undefined;
   const id = /<task-id>([^<]+)<\/task-id>/.exec(s)?.[1]?.trim();
@@ -170,6 +186,7 @@ export function parseClaudeEntry(entry: unknown, now: number = Date.now()): Watc
       out.push({
         source: "claude", kind: n.ok ? "tool-ok" : "tool-error", text: output, ts, taskId: n.taskId, output,
         outputFull: fullText(n.result, 20_000), outputAnsi: n.result.includes("\x1b[") ? safeAnsi(n.result) : undefined,
+        models: answeringModels(n.result),
       });
     }
     return out;
@@ -197,7 +214,7 @@ export function parseClaudeEntry(entry: unknown, now: number = Date.now()): Watc
         const id = typeof b.tool_use_id === "string" ? b.tool_use_id : undefined;
         out.push(b.is_error === true
           ? { source: "claude", kind: "tool-error", text: output, ts, id, output, outputFull, outputAnsi }
-          : { source: "claude", kind: "tool-ok", text: output, ts, id, output, outputFull, outputAnsi });
+          : { source: "claude", kind: "tool-ok", text: output, ts, id, output, outputFull, outputAnsi, models: answeringModels(raw) });
       }
     }
     return out;

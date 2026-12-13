@@ -42,6 +42,10 @@ export interface Card {
   /** Claude's call went to tachibot. */
   via?: "tachibot";
   tool?: string;
+  /** span: what tachibot's trace says it is — a tool it ran, or a model call. Unset for anything else (a swap, a restored card). */
+  spanKind?: "tool" | "model";
+  /** tachibot call: the models its result says answered it (see `answeringModels`) */
+  answered?: string[];
   /** Claude moved the call to the background; the result comes back under this task id. */
   taskId?: string;
   /** answer: next questions the brain suggests (OpenUI's FollowUpBlock) */
@@ -121,7 +125,7 @@ export function applyEvent(state: CardState, e: WatchEvent, max = 200): CardStat
       if (card) {
         // a fallback seen on the trace stream outranks a plain "ok"
         const keep = card.status === "fallback" && status === "ok";
-        return { cards: patchCard(cards, card.key, { status: keep ? "fallback" : status, output: e.output, full: e.outputFull, fullAnsi: e.outputAnsi, ms: e.ts - card.ts }) ?? cards, alias };
+        return { cards: patchCard(cards, card.key, { status: keep ? "fallback" : status, output: e.output, full: e.outputFull, fullAnsi: e.outputAnsi, ms: e.ts - card.ts, ...(card.via === "tachibot" && e.models ? { answered: e.models } : {}) }) ?? cards, alias };
       }
       return state; // result of a call we don't list (plain Claude tool, or before the backfill)
     }
@@ -134,7 +138,7 @@ export function applyEvent(state: CardState, e: WatchEvent, max = 200): CardStat
       }
       return add({
         ...base, key: e.id ?? nextKey("s"), type: "span", title: e.spanKind === "model" ? (e.tool ?? e.text) : e.text,
-        status: "running", depth: depthOf(e.parentId), input: e.input, tool: e.tool,
+        status: "running", depth: depthOf(e.parentId), input: e.input, tool: e.tool, spanKind: e.spanKind,
       }, e.parentId);
     }
     case "usage": {
@@ -160,7 +164,7 @@ export function applyEvent(state: CardState, e: WatchEvent, max = 200): CardStat
       if (e.output !== undefined) patch.output = e.output;
       if (e.outputFull !== undefined) patch.full = e.outputFull;
       if (target) return { cards: patchCard(cards, target.key, patch) ?? cards, alias };
-      return add({ ...base, key: e.id ?? nextKey("s"), type: "span", title: e.tool ?? e.text, depth: depthOf(e.parentId), ...patch } as Card, e.parentId);
+      return add({ ...base, key: e.id ?? nextKey("s"), type: "span", title: e.tool ?? e.text, depth: depthOf(e.parentId), tool: e.tool, spanKind: e.spanKind, ...patch } as Card, e.parentId);
     }
     case "thought":
       return add({

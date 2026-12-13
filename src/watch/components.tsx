@@ -203,10 +203,10 @@ export function gauge(elapsedMs: number, totalMs: number, cells = 10): string {
 }
 
 /** "openrouter:moonshotai/kimi-k3" → "kimi-k3"; "grok:grok-4.7" → "grok-4.7". */
-export function shortModel(title: string): string {
+export function shortModel(title: string, max = 18): string {
   const t = title.replace(/^tachibot · /, "");
   const after = t.includes(":") ? t.slice(t.indexOf(":") + 1) : t;
-  return (after.split("/").pop() ?? after).slice(0, 18);
+  return (after.split("/").pop() ?? after).slice(0, max);
 }
 
 /** How long a tachibot tool may run before its timeout (tachibot's per-model limits). */
