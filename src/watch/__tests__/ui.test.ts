@@ -26,6 +26,66 @@ describe("tachibot-only pane", () => {
     expect(items[0].call).toMatchObject({ via: "tachibot", title: "tachibot · jury" });
   });
 
+  it("names a call by the model that ran it, the tool only until a model is known", async () => {
+    const { callName } = await import("../ui.js");
+    const call = card({ key: "c", via: "tachibot", title: "tachibot · gemini_brainstorm" });
+    const span = (key: string, title: string, extra: Partial<Card> = {}) => card({ key, type: "span", spanKind: "model", depth: 1, title, source: "tachibot", ...extra });
+    expect(callName(groupItems([call])[0])).toBe("gemini_brainstorm");
+    expect(callName(groupItems([call, span("m1", "gemini:gemini-4-carbon")])[0])).toBe("gemini-4-carbon");
+    // several models: the first, and how many more; the same model twice counts once; thoughts are not models
+    const many = groupItems([call, span("m1", "grok:grok-4.7"), span("m2", "grok:grok-4.7"), span("m3", "openrouter:moonshotai/kimi-k3"), card({ key: "t", type: "thought", depth: 1, title: "1/3", source: "tachibot" })])[0];
+    expect(callName(many)).toBe("grok-4.7 +1");
+  });
+
+  it("names a call only by real model spans, and by the model that answered after a fallback", async () => {
+    const { callName, filterItems } = await import("../ui.js");
+    const { applyEvent, EMPTY } = await import("../store.js");
+    const { parseTraceEvent } = await import("../events.js");
+    const trace = (e: Record<string, unknown>) => parseTraceEvent({ ts: 1100, ...e } as never)!;
+    let st = EMPTY;
+    st = applyEvent(st, { source: "claude", kind: "tool", text: "tachibot-mcp · jury: safe?", ts: 1000, id: "tu1", input: "safe?", via: "tachibot", tool: "jury" });
+    st = applyEvent(st, trace({ type: "span.start", id: "1", kind: "tool", name: "jury" }));
+    // a tool the call ran inside itself is not a model
+    st = applyEvent(st, trace({ type: "span.start", id: "2", parentId: "1", kind: "tool", name: "gemini_brainstorm" }));
+    st = applyEvent(st, trace({ type: "span.start", id: "3", parentId: "2", kind: "model", name: "gemini:gemini-4-carbon" }));
+    // a transport retry of the same model is not another model
+    st = applyEvent(st, trace({ type: "swap", id: "w1", parentId: "3", name: "swap -> gemini-4-carbon" }));
+    st = applyEvent(st, trace({ type: "span.end", id: "3", parentId: "2", kind: "model", name: "gemini:gemini-4-carbon", ms: 900, output: "ok" }));
+    const one = groupItems(st.cards);
+    expect(callName(one[0])).toBe("gemini-4-carbon");
+    // searching for the name on the row finds the row; the tool name still does too
+    expect(filterItems(one, "gemini-4-carbon")).toHaveLength(1);
+    expect(filterItems(one, "jury")).toHaveLength(1);
+    // the requested model failed over: the row names the one that answered
+    st = applyEvent(st, trace({ type: "span.start", id: "4", parentId: "1", kind: "model", name: "openrouter:moonshotai/kimi-k3" }));
+    st = applyEvent(st, trace({ type: "span.end", id: "4", parentId: "1", kind: "model", name: "openrouter:moonshotai/kimi-k3", ms: 900, degradedTo: "grok-4.7", output: "ok" }));
+    expect(callName(groupItems(st.cards)[0])).toBe("gemini-4-carbon +1");
+    expect(filterItems(groupItems(st.cards), "grok-4.7")).toHaveLength(1);
+  });
+
+  it("names a call from the models line tachibot ends its result with, trace or no trace", async () => {
+    const { callName } = await import("../ui.js");
+    const { applyEvent, EMPTY } = await import("../store.js");
+    const { answeringModels } = await import("../events.js");
+    expect(answeringModels("verdict: yes\n\n[models: deepseek/deepseek-v4-pro-0813, gpt-6.3-astra]\n")).toEqual(["deepseek/deepseek-v4-pro-0813", "gpt-6.3-astra"]);
+    expect(answeringModels("\x1b[1mdone\x1b[0m\n\n[models: gemini-4-carbon]\x1b[0m")).toEqual(["gemini-4-carbon"]);
+    // only the last line, and only well-formed ids: text that merely mentions the marker is not it
+    expect(answeringModels("[models: gemini-4-carbon]\nand then more text")).toBeUndefined();
+    expect(answeringModels("[models: not a model id]")).toBeUndefined();
+    expect(answeringModels("an older tachibot: no line at all")).toBeUndefined();
+    const run = (tool: { via?: "tachibot"; tool: string }, result: string) => {
+      let st = applyEvent(EMPTY, { source: "claude", kind: "tool", text: "call", ts: 1000, id: "tu1", ...tool });
+      st = applyEvent(st, { source: "claude", kind: "tool-ok", text: result, ts: 2000, id: "tu1", output: result, outputFull: result, models: answeringModels(result) });
+      return st.cards[0];
+    };
+    const done = run({ via: "tachibot", tool: "jury" }, "verdict: yes\n\n[models: deepseek/deepseek-v4-pro-0813, gpt-6.3-astra]");
+    expect(callName(groupItems([done])[0])).toBe("deepseek-v4-pro-0813 +1");
+    // the line answers for the call even when the trace named the model that was asked
+    expect(callName(groupItems([done, card({ key: "m", type: "span", spanKind: "model", depth: 1, title: "openrouter:moonshotai/kimi-k3", source: "tachibot" })])[0])).toBe("deepseek-v4-pro-0813 +1");
+    // a plain Claude tool that happens to print such a line is not a tachibot call
+    expect(run({ tool: "Bash" }, "ok\n\n[models: gemini-4-carbon]").answered).toBeUndefined();
+  });
+
   it("follows the most recently finished call, not a newer running one", () => {
     const items = groupItems([
       card({ key: "a", via: "tachibot", ts: 1000, ms: 9000, status: "ok" }),   // perplexity, done at 10s
@@ -162,6 +222,17 @@ describe("components", () => {
   });
 });
 
+describe("calls legend", () => {
+  it("shows whole entries only: tighter gaps first, then fewer entries", async () => {
+    const { legendFit } = await import("../ui.js");
+    const text = (width: number) => { const { items, gap } = legendFit(width); return items.map((l) => `${l.glyph} ${l.label}`).join(gap); };
+    expect(text(40)).toBe("● ok  ◉ open  ✗ error  ◆ brain  ●2 notes");
+    expect(text(37)).toBe("● ok ◉ open ✗ error ◆ brain ●2 notes"); // the width in the report: it read "●2 no…"
+    expect(text(30)).toBe("● ok ◉ open ✗ error ◆ brain");
+    expect(text(3)).toBe("");
+  });
+});
+
 describe("design pieces", () => {
   const plain = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
   it("draws Steps chips, a timeout gauge and short model names", async () => {
@@ -215,6 +286,21 @@ describe("search", () => {
     expect(filterItems(items, "kimi caps").map((i) => i.call!.key)).toEqual(["b"]);
     expect(filterItems(items, "OPENUI").map((i) => i.call!.key)).toEqual(["a"]);
     expect(filterItems(items, "")).toHaveLength(2);
+  });
+});
+
+describe("days", () => {
+  it("says which day a call is from, and marks where a new day starts", async () => {
+    const { dayLabel, timeGroups, groupItems } = await import("../ui.js");
+    const at = (d: number, h: number, m = 0) => new Date(2026, 11, d, h, m).getTime();
+    const now = at(13, 15, 51);
+    expect(dayLabel(at(13, 1, 54), now)).toBe("today · Sun 13 Dec"); // after midnight is today, however long ago it feels
+    expect(dayLabel(at(12, 23, 59), now)).toBe("yesterday · Sat 12 Dec");
+    expect(dayLabel(at(11, 9), now)).toBe("Fri 11 Dec");
+    const mk = (key: string, ts: number) => ({ key, type: "tool", via: "tachibot", source: "claude", depth: 0, ts, status: "ok", title: "tachibot · x" });
+    const g = timeGroups(groupItems([mk("a", at(12, 23, 58)), mk("b", at(13, 0, 1)), mk("c", at(13, 0, 2))] as never[]), now);
+    // 24-hour, whatever the machine's locale: "11:58" with the PM dropped reads as the morning
+    expect([...g.entries()]).toEqual([[0, "yesterday · Sat 12 Dec · 23:58"], [1, "today · Sun 13 Dec · 00:01"]]);
   });
 });
 

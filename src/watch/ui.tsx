@@ -42,7 +42,7 @@ const ICON: Record<Card["status"], { icon: string; color: string }> = {
 };
 
 function time(ts: number): string {
-  return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return new Date(ts).toLocaleTimeString([], { hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 /**
@@ -63,13 +63,29 @@ export function wrap(text: string, width: number): string[] {
 /** A gap this long between two calls starts a new time group in the list. */
 export const GROUP_GAP_MS = 5 * 60_000;
 
-/** Index → divider label ("23:41") for each item that starts a new time group. */
-export function timeGroups(items: Item[]): Map<number, string> {
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** The calendar day of `ts`, counted in whole days since some fixed local midnight. */
+const dayOf = (ts: number) => { const d = new Date(ts); return Math.round(new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 86_400_000); };
+
+/** The day a call was made, for the list: "today · Sun 13 Dec", "yesterday · Sat 12 Dec", "Fri 11 Dec". */
+export function dayLabel(ts: number, now = Date.now()): string {
+  const d = new Date(ts);
+  const date = `${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}`;
+  const ago = dayOf(now) - dayOf(ts);
+  return ago === 0 ? `today · ${date}` : ago === 1 ? `yesterday · ${date}` : date;
+}
+
+/** Index → divider label ("23:41", with the day where a new day starts) for each item that starts a new time group. */
+export function timeGroups(items: Item[], now = Date.now()): Map<number, string> {
   const out = new Map<number, string>();
   let prev: number | undefined;
   items.forEach((it, i) => {
     const ts = (it.call ?? it.loose)!.ts;
-    if (prev === undefined || ts - prev > GROUP_GAP_MS) out.set(i, new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+    const hm = new Date(ts).toLocaleTimeString([], { hourCycle: "h23", hour: "2-digit", minute: "2-digit" });
+    if (prev === undefined || dayOf(ts) !== dayOf(prev)) out.set(i, `${dayLabel(ts, now)} · ${hm}`);
+    else if (ts - prev > GROUP_GAP_MS) out.set(i, hm);
     prev = ts;
   });
   return out;
@@ -146,13 +162,13 @@ export function inputPreview(input: string | undefined): string {
   return any ? any[1] : t;
 }
 
-/** Search: keep the calls (and notes) whose tool, input or output contains every word of `q`. */
+/** Search: keep the calls (and notes) whose tool, model, input or output contains every word of `q`. */
 export function filterItems(items: Item[], q: string): Item[] {
   const words = q.toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return items;
   const hay = (it: Item) => {
     const c = it.call ?? it.loose!;
-    return [c.title, c.input, c.inputFull, c.full ?? c.output, ...(it.group ?? []).map((n) => n.output), ...it.notes.map((n) => n.output)].join("\n").toLowerCase();
+    return [c.title, ...(it.call ? modelsOf(it) : []), c.input, c.inputFull, c.full ?? c.output, ...(it.group ?? []).map((n) => n.output), ...it.notes.map((n) => n.output)].join("\n").toLowerCase();
   };
   return items.filter((it) => words.every((w) => hay(it).includes(w)));
 }
@@ -543,7 +559,7 @@ export function chatLines(cards: Card[], asking: { question: string; since: numb
   let watcher = 0;
   // every message is a bubble: a gutter rule in the speaker's color
   const inner = width - 2;
-  const hhmm = (ts: number) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const hhmm = (ts: number) => new Date(ts).toLocaleTimeString([], { hourCycle: "h23", hour: "2-digit", minute: "2-digit" });
   const askHead = (q: string, ts?: number) => {
     lines.push({ text: "" });
     lines.push({ text: `You #${++you}${ts ? ` · ${hhmm(ts)}` : ""}`, bold: true, color: THEME.you, bar: THEME.you });
@@ -632,6 +648,27 @@ export function tokenTags(it: Item): Array<{ label: string; color?: string }> {
   return [{ label: `in ${k(tin)} · out ${k(tout)}${reason ? ` · think ${k(reason)}` : ""}`, color: "#8b949e" }];
 }
 
+/**
+ * The distinct models a call ran, short names in order. tachibot's own account of who
+ * answered (the line its result ends with) wins; until the result is in, or with a tachibot
+ * that writes no such line, the trace says. There only model spans count — a tool the call
+ * ran inside itself, or a transport swap, is not a model — and a call that fell back is
+ * named by the model that answered, not the one that was asked.
+ */
+function modelsOf(it: Item): string[] {
+  // whole ids: a name cut at 18 columns ("deepseek-v4-pro-08") is a different model; the row truncates to its width
+  const name = (id: string) => shortModel(id, Infinity);
+  if (it.call?.answered?.length) return [...new Set(it.call.answered.map(name))];
+  return [...new Set(it.models.filter((m) => m.spanKind === "model").map((m) => name(m.status === "fallback" && m.cite ? m.cite : m.title)))];
+}
+
+/** What a call is listed as: the model that ran it (`+N` for the others), the tool until a model is known. */
+export function callName(it: Item): string {
+  const [first, ...rest] = modelsOf(it);
+  if (!first) return (it.call?.title ?? "").replace(/^tachibot · /, "");
+  return rest.length ? `${first} +${rest.length}` : first;
+}
+
 export type CardTab = "OUTPUT" | "INPUT" | "MODELS";
 
 /** Which tab each card line belongs to: STEPS and "behind the scenes" → MODELS, INPUT → INPUT, the rest → OUTPUT. */
@@ -717,9 +754,9 @@ function Row({ it, selected, reviewing, frame = 0, now = 0, inOpen = false, widt
   const noteCount = it.notes.filter((n) => n.type === "note").length;
   const ms = c.status === "running" ? now - c.ts : c.ms;
   const right = ms === undefined ? time(c.ts) : ms < 60_000 ? `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s` : `${Math.floor(ms / 60_000)}m${String(Math.round((ms % 60_000) / 1000)).padStart(2, "0")}`;
-  const name = c.title.replace(/^tachibot · /, "");
+  const name = callName(it);
   // a short hint after the name: the planner's step, else the input's first words
-  const step = /planner_maker$/.test(name) ? /Step\s+(\d+)\s*\/\s*(\d+)/.exec(c.output ?? c.full ?? "") : null;
+  const step = /planner_maker$/.test(c.title) ? /Step\s+(\d+)\s*\/\s*(\d+)/.exec(c.output ?? c.full ?? "") : null;
   const rightW = 7 + (noteCount ? 3 + String(noteCount).length : 0) + (reviewing ? 2 : 0);
   // a hint shows whole or not at all — never "Draft th…"; long inputs keep their first words only if they fit
   const room = Math.max(0, width - 6 - stringWidth(name) - rightW - 2);
@@ -751,6 +788,28 @@ function Row({ it, selected, reviewing, frame = 0, now = 0, inOpen = false, widt
       </Box>
     </Box>
   );
+}
+
+/** What the marks in the calls list mean. */
+const LEGEND = [
+  { glyph: "●", color: THEME.ok, label: "ok" },
+  { glyph: "◉", color: THEME.note, label: "open" },
+  { glyph: "✗", color: "#ff7b72", label: "error" },
+  { glyph: "◆", color: THEME.note, label: "brain" },
+  { glyph: "●2", color: THEME.note, label: "notes" },
+];
+
+/**
+ * The legend entries that fit `width` whole — never a word cut to "no…". Two spaces between
+ * entries when they all fit that way, one when that is what it takes, and past that the
+ * last entries go.
+ */
+export function legendFit(width: number): { items: typeof LEGEND; gap: string } {
+  const w = (items: typeof LEGEND, gap: number) => items.reduce((n, l) => n + stringWidth(`${l.glyph} ${l.label}`), 0) + gap * Math.max(0, items.length - 1);
+  if (w(LEGEND, 2) <= width) return { items: LEGEND, gap: "  " };
+  let items = LEGEND;
+  while (items.length && w(items, 1) > width) items = items.slice(0, -1);
+  return { items, gap: " " };
 }
 
 /** Lay out stat chips left to right with 2-space gaps, dropping the ones that don't fit. */
@@ -986,7 +1045,7 @@ export function humanTime(value: string, now = Date.now()): string {
   if (dateOnly) return `${day} · ${ago}`;
   const h = d.getHours();
   const part = h >= 5 && h < 12 ? "☼ morning" : h >= 12 && h < 14 ? "☀ midday" : h >= 14 && h < 18 ? "◑ afternoon" : h >= 18 && h < 22 ? "☾ evening" : "✦ night";
-  const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  const time = d.toLocaleTimeString("en-GB", { hourCycle: "h23", hour: "2-digit", minute: "2-digit" });
   return `${day} · ${time} ${part} · ${ago}`;
 }
 
@@ -1956,13 +2015,18 @@ function App({ controller }: { controller: WatchController }) {
         <CardHeader
           icon={c.status === "running" ? <Spinner frame={frame} color="#e3b341" /> : ICON[c.status].icon}
           iconColor={ICON[c.status].color}
-          title={c.title.replace(/^tachibot · /, "")}
+          title={callName(it)}
           tags={[
+            // the tool, once a model has taken its place as the title
+            ...(modelsOf(it).length ? [{ label: c.title.replace(/^tachibot · /, ""), color: THEME.muted }] : []),
             { label: c.status, color: ICON[c.status].color },
             ...(c.ms !== undefined ? [{ label: `${(c.ms / 1000).toFixed(1)}s`, color: "#f0f6fc" }] : []),
             ...tokenTags(it),
             ...(c.status === "running" ? [{ label: gauge(nowMs - c.ts, toolTimeoutMs(c.title)), color: "#e3b341" }] : []),
-            ...[...new Set(it.models.filter((m) => m.type !== "thought").map((m) => shortModel(m.title)))].slice(0, 4).map((m) => ({ label: m, color: "#56d364" })),
+            // no model to name: say why, where the model would be
+            ...(!modelsOf(it).length && c.status !== "running" && !s.tachibot.startsWith("connected") ? [{ label: "model unknown · trace off", color: "#e3b341" }] : []),
+            // the title names the first model; the others follow as tags
+            ...modelsOf(it).slice(1, 4).map((m) => ({ label: m, color: "#56d364" })),
             ...(it.notes.some((n) => n.type === "note") ? [{ label: `● ${it.notes.filter((n) => n.type === "note").length}`, color: "#e3b341" }] : []),
             ...(c.cite ? [{ label: `↳ ${c.cite}`, color: "#e3b341" }] : []),
             ...(confidenceMeter(c.full ?? c.output ?? "") ? [{ label: confidenceMeter(c.full ?? c.output ?? "")!, color: "#e3b341" }] : []),
@@ -2041,7 +2105,7 @@ function App({ controller }: { controller: WatchController }) {
   const openGroup = qgroups.find((g) => idx >= g.start && idx <= g.end);
   const groupHeader = (g: QuestionGroup, open: boolean, w: number) => {
     const n = items.slice(g.start, g.end + 1).filter((it) => it.call).length;
-    const at = new Date((items[g.start].call ?? items[g.start].loose)!.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const at = new Date((items[g.start].call ?? items[g.start].loose)!.ts).toLocaleTimeString([], { hourCycle: "h23", hour: "2-digit", minute: "2-digit" });
     return (
       <Box key={`g${g.key}${g.start}`} height={1} overflow="hidden">
         <Box flexGrow={1} flexShrink={1} overflow="hidden">
@@ -2112,8 +2176,16 @@ function App({ controller }: { controller: WatchController }) {
                 targets.push(k);
               }
             }
+            let day: string | undefined;
             for (const g of qgroups) {
               const open = g === openGroup;
+              // the day, once per day: a list that spans midnight says which calls are today's
+              const d = dayLabel((items[g.start].call ?? items[g.start].loose)!.ts, nowMs);
+              if (d !== day) {
+                day = d;
+                rowsOut.push(<Box key={`day${g.start}`} height={1} overflow="hidden"><Text color={THEME.muted} wrap="truncate-end">{d}</Text></Box>);
+                targets.push(g.end);
+              }
               rowsOut.push(groupHeader(g, open, listW - 4));
               targets.push(g.end);
               if (open) {
@@ -2156,7 +2228,10 @@ function App({ controller }: { controller: WatchController }) {
               ...shownRows,
               <Box key="spacer" flexGrow={1} />,
               <Box key="legend" height={1} overflow="hidden">
-                <Text wrap="truncate-end"><Text color={THEME.ok}>●</Text><Text color={THEME.muted}> ok  </Text><Text color={THEME.note}>◉</Text><Text color={THEME.muted}> open  </Text><Text color="#ff7b72">✗</Text><Text color={THEME.muted}> error  </Text><Text color={THEME.note}>◆</Text><Text color={THEME.muted}> brain  </Text><Text color={THEME.note}>●2</Text><Text color={THEME.muted}> notes</Text></Text>
+                {(() => {
+                  const { items: shown, gap } = legendFit(listW - 4);
+                  return <Text wrap="truncate-end">{shown.map((l, j) => <Text key={l.label}><Text color={THEME.muted}>{j ? gap : ""}</Text><Text color={l.color}>{l.glyph}</Text><Text color={THEME.muted}>{` ${l.label}`}</Text></Text>)}</Text>;
+                })()}
               </Box>,
             ];
           })()}

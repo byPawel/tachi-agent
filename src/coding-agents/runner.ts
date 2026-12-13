@@ -174,7 +174,6 @@ export function buildCodingAgentCommand(args: RunCodingAgentArgs & { cwd: string
   if (args.agent === "codex") {
     const argv = [
       "exec",
-      "--ephemeral",
       "--json",
       "--color", "never",
       "--sandbox", mode === "write" ? "workspace-write" : "read-only",
