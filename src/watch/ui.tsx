@@ -730,6 +730,20 @@ function detailFor(it: Item, width: number, reviewing: boolean, expanded = false
 const PULSE_MS = 2000;
 const PULSE_BG = "#3a3210";
 
+/** What a call row says after its mark, in `room` columns past the name: the tool that was called when the name is a model, then the planner's step or the input's first words. Each shows whole or not at all. */
+export function rowLabels(it: Item, room: number): { name: string; tool: string; hint: string } {
+  const c = it.call!;
+  const name = callName(it);
+  const called = modelsOf(it).length ? c.title.replace(/^tachibot · /, "") : "";
+  const tool = called && stringWidth(called) + 3 <= room ? called : "";
+  const left = Math.max(0, room - (tool ? stringWidth(tool) + 3 : 0) - 2);
+  const step = /planner_maker$/.test(c.title) ? /Step\s+(\d+)\s*\/\s*(\d+)/.exec(c.output ?? c.full ?? "") : null;
+  if (step) return { name, tool, hint: left >= 4 ? `${step[1]}/${step[2]}` : "" };
+  let hint = "";
+  for (const w of (inputPreview(c.input) ?? "").split(/\s+/)) { if (stringWidth(`${hint} ${w}`.trim()) > left) break; hint = `${hint} ${w}`.trim(); }
+  return { name, tool, hint };
+}
+
 function Row({ it, selected, reviewing, frame = 0, now = 0, inOpen = false, width = 40 }: { it: Item; selected: boolean; reviewing: boolean; frame?: number; now?: number; inOpen?: boolean; width?: number }) {
   const fresh = [...(it.group ?? []), ...(it.loose ? [it.loose] : []), ...it.notes].some((n) => n.type === "note" && now - n.ts < PULSE_MS);
   // the open question's calls sit on a tinted card; the selected one is highlighted on it
@@ -754,16 +768,9 @@ function Row({ it, selected, reviewing, frame = 0, now = 0, inOpen = false, widt
   const noteCount = it.notes.filter((n) => n.type === "note").length;
   const ms = c.status === "running" ? now - c.ts : c.ms;
   const right = ms === undefined ? time(c.ts) : ms < 60_000 ? `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s` : `${Math.floor(ms / 60_000)}m${String(Math.round((ms % 60_000) / 1000)).padStart(2, "0")}`;
-  const name = callName(it);
-  // a short hint after the name: the planner's step, else the input's first words
-  const step = /planner_maker$/.test(c.title) ? /Step\s+(\d+)\s*\/\s*(\d+)/.exec(c.output ?? c.full ?? "") : null;
   const rightW = 7 + (noteCount ? 3 + String(noteCount).length : 0) + (reviewing ? 2 : 0);
-  // a hint shows whole or not at all — never "Draft th…"; long inputs keep their first words only if they fit
-  const room = Math.max(0, width - 6 - stringWidth(name) - rightW - 2);
-  const words = (inputPreview(c.input) ?? "").split(/\s+/);
-  let fit = "";
-  for (const w of words) { if (stringWidth(`${fit} ${w}`.trim()) > room) break; fit = `${fit} ${w}`.trim(); }
-  const hint = step ? (room >= 4 ? `${step[1]}/${step[2]}` : "") : fit;
+  const { name, tool, hint } = rowLabels(it, width - 6 - rightW - stringWidth(callName(it)));
+  const step = /planner_maker$/.test(c.title);
   return (
     <Box height={1} overflow="hidden" backgroundColor={bg}>
       <Box flexGrow={1} flexShrink={1} overflow="hidden">
@@ -776,6 +783,7 @@ function Row({ it, selected, reviewing, frame = 0, now = 0, inOpen = false, widt
           {c.status === "running"
             ? <Shimmer text={name} frame={frame} />
             : <Text bold={selected} color={c.status === "error" ? "#ff7b72" : selected ? "#f0f6fc" : "#7ee787"}>{name}</Text>}
+          {tool ? <Text color={THEME.muted}>{" · "}<Text color="#a5d6ff">{tool}</Text></Text> : null}
           {hint ? <Text color={step ? THEME.prompts : THEME.muted}>{`  ${hint}`}</Text> : null}
         </Text>
       </Box>
