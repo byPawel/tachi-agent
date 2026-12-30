@@ -1,7 +1,7 @@
 // src/gateway/__tests__/browser-client.test.ts
 //
 // What a browser needs to subscribe to a run from another origin (e.g. a Vite dev
-// server on :5173): CORS preflight before auth, a header-free token path for
+// server on :5173): CORS preflight before auth, a header-free ticket path for
 // EventSource (which cannot set Authorization), a way to enumerate runs after a
 // reload, and timestamps on the wire so a timeline can show elapsed time.
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
@@ -9,6 +9,7 @@ import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { createGatewayServer } from "../server.js";
 import { formatSse } from "../sse.js";
+import { STREAM_TICKET_TTL_MS } from "../ticket.js";
 import { RunRegistry } from "../registry.js";
 import type { AgentEvent } from "../../types.js";
 
@@ -82,6 +83,19 @@ describe("CORS for a browser client", () => {
     await sse.text();
   });
 
+  it("sends Vary: Origin whether or not the origin is allowed", async () => {
+    const run = await startRun(base);
+    for (const origin of [ORIGIN, "http://evil.example", undefined]) {
+      const headers = { ...AUTH, ...(origin ? { Origin: origin } : {}) };
+      for (const path of ["/runs", `/runs/${run}/events`]) {
+        const res = await fetch(`${base}${path}`, { headers });
+        await res.text();
+        expect(res.headers.get("vary")).toBe("Origin");
+        expect(res.headers.get("access-control-allow-origin")).toBe(origin === ORIGIN ? ORIGIN : null);
+      }
+    }
+  });
+
   it("reads GATEWAY_CORS_ORIGINS from env when corsOrigins is not passed", async () => {
     await new Promise<void>((r) => server.close(() => r()));
     base = await listen({ env: { GATEWAY_TOKEN: "s3cret", GATEWAY_CORS_ORIGINS: `http://a.test, ${ORIGIN}` } });
@@ -95,39 +109,105 @@ describe("no CORS unless configured (backward compatible)", () => {
     base = await listen({ env: { GATEWAY_TOKEN: "s3cret" } });
   });
 
-  it("sends no CORS headers and still 401s an unauthenticated preflight-less request", async () => {
+  it("sends no CORS headers, and OPTIONS needs auth like any other request", async () => {
     const res = await fetch(`${base}/runs`, { method: "OPTIONS", headers: { Origin: ORIGIN } });
+    expect(res.status).toBe(401);
     expect(res.headers.get("access-control-allow-origin")).toBeNull();
+    expect(res.headers.get("vary")).toBeNull();
+    const authed = await fetch(`${base}/runs`, { method: "OPTIONS", headers: { ...AUTH, Origin: ORIGIN } });
+    expect(authed.status).toBe(404);
     const unauth = await fetch(`${base}/runs`, { method: "POST", body: "{}" });
     expect(unauth.status).toBe(401);
   });
 });
 
-describe("?token= for EventSource (header-free auth on the SSE route only)", () => {
+describe("?ticket= for EventSource (header-free auth on one run's SSE route only)", () => {
+  let clock: number;
+  const alice = { Authorization: "Bearer tokA", "Content-Type": "application/json" };
+  const bob = { Authorization: "Bearer tokB", "Content-Type": "application/json" };
+
   beforeEach(async () => {
-    base = await listen({ env: { GATEWAY_TOKEN: "s3cret" }, heartbeatMs: 50 });
+    clock = 1_000_000;
+    base = await listen({ env: { GATEWAY_TOKENS: "alice:tokA,bob:tokB" }, heartbeatMs: 50, now: () => clock });
   });
 
-  it("accepts a valid ?token= on GET /runs/:id/events", async () => {
-    const run = await startRun(base);
-    const res = await fetch(`${base}/runs/${run}/events?token=s3cret`);
+  async function issue(run: string, auth: Record<string, string> = alice): Promise<{ ticket: string; expires_at: number }> {
+    const res = await fetch(`${base}/runs/${run}/ticket`, { method: "POST", headers: auth });
+    expect(res.status).toBe(201);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    return (await res.json()) as { ticket: string; expires_at: number };
+  }
+  const status = async (path: string, init?: RequestInit) => {
+    const res = await fetch(`${base}${path}`, init);
+    await res.text();
+    return res.status;
+  };
+
+  it("issues a ticket to a bearer and accepts it on that run's stream", async () => {
+    const run = await startRun(base, "x", alice);
+    const { ticket, expires_at } = await issue(run);
+    expect(expires_at).toBe(clock + STREAM_TICKET_TTL_MS);
+    const res = await fetch(`${base}/runs/${run}/events?ticket=${ticket}`);
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/event-stream");
-    const text = await res.text();
-    expect(text).toContain("event: final");
+    expect(await res.text()).toContain("event: final");
   });
 
-  it("rejects a wrong ?token= on the SSE route", async () => {
-    const run = await startRun(base);
-    const res = await fetch(`${base}/runs/${run}/events?token=nope`);
-    expect(res.status).toBe(401);
+  it("never accepts the bearer in the URL, as token or as ticket", async () => {
+    const run = await startRun(base, "x", alice);
+    expect(await status(`/runs/${run}/events?token=tokA`)).toBe(401);
+    expect(await status(`/runs/${run}/events?ticket=tokA`)).toBe(401);
   });
 
-  it("ignores ?token= on every other route", async () => {
-    const run = await startRun(base);
-    expect((await fetch(`${base}/runs/${run}?token=s3cret`)).status).toBe(401);
-    expect((await fetch(`${base}/runs?token=s3cret`)).status).toBe(401);
-    expect((await fetch(`${base}/runs?token=s3cret`, { method: "POST", body: JSON.stringify({ task: "x" }) })).status).toBe(401);
+  it("issues only to an authenticated caller of the tenant that owns the run", async () => {
+    const run = await startRun(base, "x", alice);
+    const { ticket } = await issue(run);
+    expect(await status(`/runs/${run}/ticket`, { method: "POST" })).toBe(401);
+    expect(await status(`/runs/${run}/ticket?ticket=${ticket}`, { method: "POST" })).toBe(401);
+    expect(await status(`/runs/${run}/ticket`, { method: "POST", headers: bob })).toBe(404);
+  });
+
+  it("expires", async () => {
+    const run = await startRun(base, "x", alice);
+    const { ticket } = await issue(run);
+    clock += STREAM_TICKET_TTL_MS - 1;
+    expect(await status(`/runs/${run}/events?ticket=${ticket}`)).toBe(200);
+    clock += 1;
+    expect(await status(`/runs/${run}/events?ticket=${ticket}`)).toBe(401);
+  });
+
+  it("is refused for another run, another tenant's run, or an altered expiry", async () => {
+    const run = await startRun(base, "x", alice);
+    const { ticket, expires_at } = await issue(run);
+    const sibling = await startRun(base, "y", alice);
+    const foreign = await startRun(base, "z", bob);
+    expect(await status(`/runs/${sibling}/events?ticket=${ticket}`)).toBe(401);
+    expect(await status(`/runs/${foreign}/events?ticket=${ticket}`)).toBe(401);
+    const extended = ticket.replace(String(expires_at), String(expires_at + 60_000));
+    expect(await status(`/runs/${run}/events?ticket=${extended}`)).toBe(401);
+  });
+
+  it("authorizes no other route", async () => {
+    const run = await startRun(base, "x", alice);
+    const { ticket } = await issue(run);
+    const q = `?ticket=${ticket}`;
+    expect(await status(`/runs${q}`)).toBe(401);
+    expect(await status(`/runs${q}`, { method: "POST", body: JSON.stringify({ task: "x" }) })).toBe(401);
+    expect(await status(`/runs/${run}${q}`)).toBe(401);
+    expect(await status(`/runs/${run}${q}`, { method: "DELETE" })).toBe(401);
+    expect(await status(`/runs/${run}/cancel${q}`, { method: "POST" })).toBe(401);
+    // Nor does it work as a bearer.
+    expect(await status(`/runs`, { headers: { Authorization: `Bearer ${ticket}` } })).toBe(401);
+  });
+
+  it("lets the Authorization header decide alone when both are sent", async () => {
+    const run = await startRun(base, "x", alice);
+    const { ticket } = await issue(run);
+    const path = `/runs/${run}/events?ticket=${ticket}`;
+    expect(await status(path, { headers: { Authorization: "Bearer wrong" } })).toBe(401);
+    expect(await status(path, { headers: { Authorization: "Basic abc" } })).toBe(401);
+    expect(await status(path, { headers: { Authorization: "Bearer tokB" } })).toBe(404);
+    expect(await status(`/runs/${run}/events?ticket=junk`, { headers: { Authorization: "Bearer tokA" } })).toBe(200);
   });
 });
 

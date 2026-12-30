@@ -489,12 +489,29 @@ npm run build && node dist/frontends/gateway.js
 | `POST /runs` `{task, maxIterations?, driver?, systemPrompt?, allowTools?, history?}` | start a run → `202 {run_id}` (`history` = up to 40 `{role: "user"\|"assistant", content}` turns, ≤ 32 KiB — chat continuity) |
 | `GET /runs` | the tenant's runs, newest first (`run_id`, `status`, `task`, `created_at`, `last_activity`, `seq`) — lets a UI recover after a reload |
 | `GET /runs/:id` | run state + final result (+ `task`, `created_at`, `seq`, `iterations`, `tool_calls`, `halted_by`) |
-| `GET /runs/:id/events` | **SSE** stream: `step` / `assistant` / `tool-result` / `cost` / `final` / `error` / `heartbeat`. Every `data` payload carries `ts` (epoch ms). Accepts `?token=<bearer>` in place of the header, since `EventSource` cannot set one — this is the only route that does. |
+| `GET /runs/:id/events` | **SSE** stream: `step` / `assistant` / `tool-result` / `cost` / `final` / `error` / `heartbeat`. Every `data` payload carries `ts` (epoch ms). Also accepts `?ticket=<ticket>` in place of the header (see **Browser clients**). |
+| `POST /runs/:id/ticket` | issue a stream ticket → `201 {ticket, expires_at}`; opens this run's event stream only, for 60 s |
 | `DELETE /runs/:id` | cancel (cooperative abort) |
 
-All requests require `Authorization: Bearer <token>`; run ids are namespaced per tenant. The async-job + SSE shape is resilient to disconnects, with resumable replay via `Last-Event-ID`. Keep the model local even when the gateway is hosted, and put rate-limits and quotas at this boundary.
+All requests require `Authorization: Bearer <token>` (the event stream also takes a ticket); run ids are namespaced per tenant. The async-job + SSE shape is resilient to disconnects, with resumable replay via `Last-Event-ID`. Keep the model local even when the gateway is hosted, and put rate-limits and quotas at this boundary.
 
-**Browser clients.** Set `GATEWAY_CORS_ORIGINS="http://localhost:5173"` (comma-separated; `*` for any) and the gateway answers `OPTIONS` preflights before auth and echoes the allowed origin on every response, including the SSE stream. Unset, no CORS header is ever sent, which is what every non-browser client has always seen.
+**Finished runs expire.** Runs live in memory. A finished run with no client attached to its stream is evicted once it has been idle for `TACHI_SESSION_TTL_MS` (default `600000`, 10 minutes), after which `GET /runs/:id` and its event stream answer `404` and it leaves `GET /runs`. Polling `GET /runs/:id` does not extend that time. Fetch results before then, or raise the TTL; earlier versions of the plain gateway kept every run until restart. The value must be a positive number of milliseconds; anything else falls back to the default.
+
+**Shutdown.** On `SIGINT`/`SIGTERM` the gateway refuses new runs, sends each open stream a `shutdown` event, ends it, and exits. Runs still in progress are not waited for.
+
+**Browser clients.** Set `GATEWAY_CORS_ORIGINS="http://localhost:5173"` (comma-separated; `*` for any) and the gateway answers `OPTIONS` preflights before auth and echoes the allowed origin on every response, including the SSE stream. Unset, no CORS header is ever sent and `OPTIONS` needs auth like any other request, which is what every non-browser client has always seen.
+
+`EventSource` cannot set an `Authorization` header, and a bearer token in a URL ends up in proxy logs and browser history. So exchange the bearer for a ticket first, and put only that in the URL:
+
+```js
+const { ticket } = await (await fetch(`${base}/runs/${id}/ticket`, {
+  method: "POST",
+  headers: { Authorization: `Bearer ${token}` },
+})).json();
+const events = new EventSource(`${base}/runs/${id}/events?ticket=${ticket}`);
+```
+
+A ticket works for one run's event stream and no other route, and expires after 60 seconds; a stream already open stays open. `EventSource` reuses its URL when it reconnects, so after a drop past that minute it gets a `401` and stops: request a new ticket and reopen with `&lastEventId=<last id seen>` to resume. If an `Authorization` header is sent too, only the header counts.
 
 ### OpenClaw bridge
 
@@ -691,7 +708,7 @@ All configuration is via environment variables (e.g. in `.env`, loaded with `nod
 | `GATEWAY_CORS_ORIGINS` | unset | Comma-separated browser origins allowed to call the gateway (CORS); `*` allows any. Unset = no CORS headers. |
 | `TACHI_DAEMON_URL` | unset | When set, thin clients (cli/repl/telegram/slack) attach to the daemon instead of building a local runtime. |
 | `TACHI_DAEMON_PORT` | `8787` | Daemon listen port. |
-| `TACHI_SESSION_TTL_MS` | `600000` | Idle TTL before an unattached finished run is GC'd. |
+| `TACHI_SESSION_TTL_MS` | `600000` | Idle TTL (ms) before an unattached finished run is evicted, on both the gateway and the daemon; `GET /runs/:id` is `404` after that. Not a positive number = default. |
 | `TACHI_SESSION_BUFFER_MAX` | `10000` | Per-run SSE replay ring-buffer cap. |
 | `TACHI_DRAIN_TIMEOUT_MS` | `30000` | Hard upper bound on graceful-shutdown drain. |
 | `TACHI_DEBUG` | off | Verbose stderr diagnostics. |

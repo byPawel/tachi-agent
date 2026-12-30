@@ -5,6 +5,7 @@ import type { AgentEvent, HistoryTurn } from "../types.js";
 import type { GatewayEvent } from "./types.js";
 import { RunRegistry } from "./registry.js";
 import { parseBearer, resolveTenant } from "./auth.js";
+import { StreamTickets } from "./ticket.js";
 import { formatSse, SSE_HEADERS } from "./sse.js";
 import { corsHeadersFor, parseCorsOrigins, CORS_MAX_AGE_SECONDS } from "./cors.js";
 import type { RunEventLog } from "../daemon/eventlog.js";
@@ -70,12 +71,12 @@ class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
 
-function writeJson(res: http.ServerResponse, status: number, body: unknown, extra?: Record<string, string> | null): void {
-  res.writeHead(status, { "Content-Type": "application/json", ...(extra ?? {}) });
+function writeJson(res: http.ServerResponse, status: number, body: unknown, extra?: Record<string, string>): void {
+  res.writeHead(status, { "Content-Type": "application/json", ...extra });
   res.end(JSON.stringify(body));
 }
 
-/** Only the SSE route may authenticate via `?token=`: EventSource cannot set headers. */
+/** Only the SSE route may authenticate via `?ticket=`: EventSource cannot set headers. */
 function isSseRoute(method: string | undefined, parts: string[]): boolean {
   return method === "GET" && parts.length === 3 && parts[0] === "runs" && parts[2] === "events";
 }
@@ -111,26 +112,33 @@ export function createGatewayServer(
   const maxTaskChars = opts.maxTaskChars ?? DEFAULT_MAX_TASK_CHARS;
   const corsOrigins = opts.corsOrigins ?? parseCorsOrigins(env.GATEWAY_CORS_ORIGINS);
   const now = opts.now ?? Date.now;
+  const tickets = new StreamTickets(now);
   // Expose the registry's TTL/GC sweep to the daemon (drives periodic memory reclaim).
   if (controls) controls.collect = (ttlMs: number) => registry.collect(ttlMs);
 
   return http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     const parts = url.pathname.split("/").filter(Boolean); // e.g. ["runs", "<id>", "events"]
-    // CORS headers for this request's origin (null unless the origin is allow-listed).
+    // CORS headers for this request's origin (empty unless CORS is configured).
     const cors = corsHeadersFor(req.headers.origin, corsOrigins);
     const json = (r: http.ServerResponse, status: number, body: unknown) => writeJson(r, status, body, cors);
     try {
       // Preflight carries no Authorization by design, so it is answered before auth.
-      // An unlisted origin gets a bare 204 with no CORS headers: the browser blocks it.
-      if (req.method === "OPTIONS") {
-        res.writeHead(204, cors ? { ...cors, "Access-Control-Max-Age": String(CORS_MAX_AGE_SECONDS) } : {});
+      // An unlisted origin gets a 204 with no Allow-* headers: the browser blocks it.
+      // With CORS unconfigured there is no preflight to answer: OPTIONS needs auth like the rest.
+      if (req.method === "OPTIONS" && corsOrigins.length > 0) {
+        const allowed = "Access-Control-Allow-Origin" in cors;
+        res.writeHead(204, allowed ? { ...cors, "Access-Control-Max-Age": String(CORS_MAX_AGE_SECONDS) } : cors);
         return void res.end();
       }
 
-      let token = parseBearer(req.headers.authorization);
-      if (token === null && isSseRoute(req.method, parts)) token = url.searchParams.get("token");
-      const tenant = resolveTenant(token, env);
+      let tenant = resolveTenant(parseBearer(req.headers.authorization), env);
+      // A ticket stands in for a missing header only; a header that was sent decides alone.
+      const ticket = url.searchParams.get("ticket");
+      if (ticket !== null && req.headers.authorization === undefined && isSseRoute(req.method, parts)) {
+        const run = registry.get(parts[1]);
+        if (run && tickets.verify(ticket, run.tenant, run.id)) tenant = { tenant: run.tenant };
+      }
       if (!tenant) return json(res, 401, { error: "unauthorized" });
 
       // GET /runs  → the tenant's runs, newest first (lets a browser recover after a reload)
@@ -270,6 +278,12 @@ export function createGatewayServer(
         const record = registry.get(parts[1]);
         if (!record || record.tenant !== tenant.tenant) return json(res, 404, { error: "not found" });
 
+        // POST /runs/:id/ticket  → short-lived credential for this run's event stream only
+        if (req.method === "POST" && parts.length === 3 && parts[2] === "ticket") {
+          const { ticket, expiresAt } = tickets.issue(tenant.tenant, record.id);
+          return writeJson(res, 201, { ticket, expires_at: expiresAt }, { ...cors, "Cache-Control": "no-store" });
+        }
+
         // GET /runs/:id/events  → SSE (with Last-Event-ID resume + gap detection)
         if (req.method === "GET" && parts.length === 3 && parts[2] === "events") {
           // Resume point: `Last-Event-ID` header (SSE-native) or `?lastEventId=` fallback.
@@ -284,7 +298,7 @@ export function createGatewayServer(
             return json(res, 409, { error: "event history gap", min_available: minSeq });
           }
 
-          res.writeHead(200, { ...SSE_HEADERS, ...(cors ?? {}) });
+          res.writeHead(200, { ...SSE_HEADERS, ...cors });
           registry.incRef(record.id); // a live SSE sink — refcount guards GC + drain
           controls?.sinks.add(res);   // track for drain-time shutdown broadcast
 
@@ -296,6 +310,7 @@ export function createGatewayServer(
           let lastWritten = lastEventId;
           const pending: Array<{ event: GatewayEvent; seq: number; ts: number }> = [];
           const write = (e: GatewayEvent, seq: number, ts: number): boolean => {
+            if (res.writableEnded) { cleanup(); return false; } // ended by a shutdown
             try {
               res.write(formatSse(e, seq, ts));
               lastWritten = seq;
@@ -307,6 +322,7 @@ export function createGatewayServer(
           // Heartbeats carry the run's current max seq as the SSE id: so an idle client
           // keeps its resume cursor fresh (reconnect asks for `> seq` correctly).
           const heartbeat = setInterval(() => {
+            if (res.writableEnded) { cleanup(); return; }
             try {
               const cur = registry.maxSeq(record.id);
               res.write(cur > 0 ? formatSse({ type: "heartbeat" }, cur, now()) : formatSse({ type: "heartbeat" }, undefined, now()));

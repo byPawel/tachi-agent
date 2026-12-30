@@ -16,15 +16,18 @@ export function parseCorsOrigins(raw: string | undefined): string[] {
 }
 
 /**
- * Headers to attach to a response for `origin`, or null when the origin is absent
- * or not allowed (the browser then blocks the response itself). The specific origin
- * is always echoed, never a literal `*`, so the allow-list stays the single gate.
+ * Headers to attach to a response for `origin`: none when CORS is not configured, and
+ * only `Vary: Origin` when the origin is absent or not allowed (the browser then blocks
+ * the response itself, and a shared cache must not serve that copy to an allowed origin).
+ * The specific origin is always echoed, never a literal `*`, so the allow-list stays
+ * the single gate.
  */
-export function corsHeadersFor(origin: string | undefined, allowed: string[]): Record<string, string> | null {
-  if (!origin || allowed.length === 0) return null;
+export function corsHeadersFor(origin: string | undefined, allowed: string[]): Record<string, string> {
+  if (allowed.length === 0) return {};
+  if (!origin) return { Vary: "Origin" };
   const lower = origin.toLowerCase();
   const ok = allowed.some((a) => a === "*" || a.toLowerCase() === lower);
-  if (!ok) return null;
+  if (!ok) return { Vary: "Origin" };
   return {
     "Access-Control-Allow-Origin": origin,
     Vary: "Origin",

@@ -5,11 +5,8 @@
  * Builds the runtime ONCE (singleton) and shares it across all runs.
  */
 import { buildAgentFromEnv } from "../runtime.js";
-import { createGatewayServer, type GatewayControls } from "../gateway/server.js";
+import { createGateway } from "../gateway/run.js";
 import { loadUserEnv } from "../env-bootstrap.js";
-
-/** Finished, unattached runs are evicted from memory after this idle time (ms). Same default as the daemon. */
-const DEFAULT_SESSION_TTL_MS = 10 * 60_000;
 
 async function main(): Promise<void> {
   await loadUserEnv(); // ~/.tachi/.env as defaults — real env vars win
@@ -19,24 +16,20 @@ async function main(): Promise<void> {
   }
   const runtime = await buildAgentFromEnv(); // singleton — reused across requests
   const port = Number(process.env.GATEWAY_PORT) || 8787;
-  // Control surface so the plain binary also sweeps its run registry: without it,
-  // finished runs (and their event ring buffers) accumulated until restart.
-  const controls: GatewayControls = { draining: false, sinks: new Set() };
-  const server = createGatewayServer(runtime, { timeoutMs: 120_000, controls });
-  const ttlMs = Number(process.env.TACHI_SESSION_TTL_MS) || DEFAULT_SESSION_TTL_MS;
-  const sweep = setInterval(() => { controls.collect?.(ttlMs); }, Math.min(ttlMs, 60_000));
-  sweep.unref();
+  const gateway = createGateway(runtime, { timeoutMs: 120_000, sessionTtl: process.env.TACHI_SESSION_TTL_MS });
 
-  const shutdown = () => {
-    controls.draining = true; // 503 new runs while we close
-    clearInterval(sweep);
-    server.close(async () => { await runtime.close(); process.exit(0); });
+  let stopping = false;
+  const stop = async (): Promise<void> => {
+    if (stopping) return; // a second signal must not close the runtime twice
+    stopping = true;
+    await gateway.shutdown();
+    try { await runtime.close(); } finally { process.exit(0); }
   };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", () => void stop());
+  process.on("SIGTERM", () => void stop());
 
   const cors = process.env.GATEWAY_CORS_ORIGINS ? ` · cors ${process.env.GATEWAY_CORS_ORIGINS}` : "";
-  server.listen(port, () => console.error(`tachi-agent gateway on :${port} · ${runtime.toolCount} tools${cors}`));
+  gateway.server.listen(port, () => console.error(`tachi-agent gateway on :${port} · ${runtime.toolCount} tools${cors}`));
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });
