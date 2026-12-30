@@ -5,7 +5,7 @@
  * Builds the runtime ONCE (singleton) and shares it across all runs.
  */
 import { buildAgentFromEnv } from "../runtime.js";
-import { createGatewayServer } from "../gateway/server.js";
+import { createGateway } from "../gateway/run.js";
 import { loadUserEnv } from "../env-bootstrap.js";
 
 async function main(): Promise<void> {
@@ -16,13 +16,20 @@ async function main(): Promise<void> {
   }
   const runtime = await buildAgentFromEnv(); // singleton — reused across requests
   const port = Number(process.env.GATEWAY_PORT) || 8787;
-  const server = createGatewayServer(runtime, { timeoutMs: 120_000 });
+  const gateway = createGateway(runtime, { timeoutMs: 120_000, sessionTtl: process.env.TACHI_SESSION_TTL_MS });
 
-  const shutdown = () => server.close(async () => { await runtime.close(); process.exit(0); });
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  let stopping = false;
+  const stop = async (): Promise<void> => {
+    if (stopping) return; // a second signal must not close the runtime twice
+    stopping = true;
+    await gateway.shutdown();
+    try { await runtime.close(); } finally { process.exit(0); }
+  };
+  process.on("SIGINT", () => void stop());
+  process.on("SIGTERM", () => void stop());
 
-  server.listen(port, () => console.error(`tachi-agent gateway on :${port} · ${runtime.toolCount} tools`));
+  const cors = process.env.GATEWAY_CORS_ORIGINS ? ` · cors ${process.env.GATEWAY_CORS_ORIGINS}` : "";
+  gateway.server.listen(port, () => console.error(`tachi-agent gateway on :${port} · ${runtime.toolCount} tools${cors}`));
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });

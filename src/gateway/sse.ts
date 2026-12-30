@@ -14,11 +14,15 @@ export const SSE_HEADERS = {
  * array index) — it is emitted as the SSE `id:` so a reconnecting client can
  * resume with `Last-Event-ID: <seq>`. Heartbeats pass no `seq` and therefore
  * carry no `id:`, so they never advance the client's resume point.
+ *
+ * `ts` (epoch ms, the registry's clock at append time) rides inside `data` as an
+ * extra field so a timeline client can show elapsed time; SSE has no other slot
+ * for it. Omitted when not given, which keeps the pre-timestamp wire shape.
  */
-export function formatSse(event: GatewayEvent, seq?: number): string {
+export function formatSse(event: GatewayEvent, seq?: number, ts?: number): string {
   const lines: string[] = [];
   if (seq !== undefined) lines.push(`id: ${seq}`);
   lines.push(`event: ${event.type}`);
-  lines.push(`data: ${JSON.stringify(event)}`);
+  lines.push(`data: ${JSON.stringify(ts === undefined ? event : { ...event, ts })}`);
   return lines.join("\n") + "\n\n";
 }
