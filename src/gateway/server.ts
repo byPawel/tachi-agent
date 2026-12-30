@@ -76,6 +76,11 @@ function writeJson(res: http.ServerResponse, status: number, body: unknown, extr
   res.end(JSON.stringify(body));
 }
 
+/** Parse the request target; some that HTTP allows (e.g. `//`) are not valid URLs → 400. */
+function parseTarget(target: string | undefined): URL {
+  try { return new URL(target ?? "/", "http://localhost"); } catch { throw new HttpError(400, "invalid request target"); }
+}
+
 /** Only the SSE route may authenticate via `?ticket=`: EventSource cannot set headers. */
 function isSseRoute(method: string | undefined, parts: string[]): boolean {
   return method === "GET" && parts.length === 3 && parts[0] === "runs" && parts[2] === "events";
@@ -117,12 +122,14 @@ export function createGatewayServer(
   if (controls) controls.collect = (ttlMs: number) => registry.collect(ttlMs);
 
   return http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://localhost");
-    const parts = url.pathname.split("/").filter(Boolean); // e.g. ["runs", "<id>", "events"]
+    // Nothing out here may throw: a rejection of this handler is unhandled and exits the process.
     // CORS headers for this request's origin (empty unless CORS is configured).
     const cors = corsHeadersFor(req.headers.origin, corsOrigins);
     const json = (r: http.ServerResponse, status: number, body: unknown) => writeJson(r, status, body, cors);
     try {
+      const url = parseTarget(req.url);
+      const parts = url.pathname.split("/").filter(Boolean); // e.g. ["runs", "<id>", "events"]
+
       // Preflight carries no Authorization by design, so it is answered before auth.
       // An unlisted origin gets a 204 with no Allow-* headers: the browser blocks it.
       // With CORS unconfigured there is no preflight to answer: OPTIONS needs auth like the rest.

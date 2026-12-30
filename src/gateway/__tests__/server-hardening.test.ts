@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { createGatewayServer } from "../server.js";
 
@@ -38,7 +38,31 @@ afterEach(async () => {
   servers = [];
 });
 
+/** Send a request head verbatim (fetch would normalise the target) and return the raw response. */
+function raw(base: string, head: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const sock = connect(Number(new URL(base).port), "127.0.0.1", () => sock.write(`${head}\r\nHost: x\r\nConnection: close\r\n\r\n`, "latin1"));
+    let out = "";
+    sock.on("data", (d) => { out += d.toString("latin1"); });
+    sock.on("close", () => resolve(out));
+    sock.on("error", reject);
+    sock.setTimeout(2000, () => sock.destroy(new Error("no response")));
+  });
+}
+
 describe("gateway hardening (security review fixes)", () => {
+  it.each(["//", "http://", "//[", "http://x:99999/"])("400s an unparsable request target %j without auth, and keeps serving", async (target) => {
+    const base = await start(immediate);
+    expect(await raw(base, `GET ${target} HTTP/1.1`)).toMatch(/^HTTP\/1\.1 400 /);
+    expect((await fetch(`${base}/runs`, { headers: AUTH })).status).toBe(200);
+  });
+
+  it("survives an Origin with unusual bytes when any origin is allowed", async () => {
+    const base = await start(immediate, { corsOrigins: ["*"] });
+    for (const c of ["\x01", "\x7f", "\xff", "\t"]) await raw(base, `GET /runs HTTP/1.1\r\nOrigin: a${c}b`);
+    expect((await fetch(`${base}/runs`, { headers: AUTH })).status).toBe(200);
+  });
+
   it("413s an oversized request body", async () => {
     const base = await start(immediate);
     const big = JSON.stringify({ task: "x".repeat(70 * 1024) });
