@@ -42,7 +42,9 @@ export async function tailClaudeTranscript(
   backfillBytes = 64 * 1024 * 1024,
 ): Promise<void> {
   let offset = -1;
-  let partial = "";
+  // the unfinished last line, as bytes: a read can end inside a multibyte character
+  let partial = Buffer.alloc(0);
+  let skipLine = false; // the backfill starts mid-line: drop that cut-off line
   while (!signal.aborted) {
     let size: number;
     try {
@@ -53,20 +55,28 @@ export async function tailClaudeTranscript(
     }
     if (offset < 0) {
       offset = Math.max(0, size - backfillBytes);
-      partial = "";
-      if (offset > 0) partial = "\u0000"; // marks "drop the first, cut-off line"
+      skipLine = offset > 0;
     }
-    if (size < offset) offset = 0; // truncated/rotated
+    if (size < offset) {
+      // truncated/rotated: what was left of the old file is not the start of the new one
+      offset = 0;
+      partial = Buffer.alloc(0);
+      skipLine = false;
+    }
     if (size > offset) {
       const fd = fs.openSync(file, "r");
       try {
         const buf = Buffer.alloc(size - offset);
-        fs.readSync(fd, buf, 0, buf.length, offset);
-        offset = size;
-        let text = (partial === "\u0000" ? "" : partial) + buf.toString("utf8");
-        if (partial === "\u0000") text = text.slice(text.indexOf("\n") + 1);
-        const lines = text.split("\n");
-        partial = lines.pop() ?? "";
+        const read = fs.readSync(fd, buf, 0, buf.length, offset);
+        offset += read;
+        const data = Buffer.concat([partial, buf.subarray(0, read)]);
+        const end = data.lastIndexOf(10) + 1;
+        partial = data.subarray(end);
+        const lines = data.toString("utf8", 0, end).split("\n");
+        if (skipLine && end > 0) {
+          lines.shift();
+          skipLine = false;
+        }
         for (const line of lines) {
           if (!line.trim()) continue;
           try {
