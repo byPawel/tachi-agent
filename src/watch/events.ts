@@ -26,7 +26,7 @@ export type WatchKind =
   | "usage";      // tokens a tachibot model call spent
 
 export interface WatchEvent {
-  source: "claude" | "tachibot";
+  source: "claude" | "pi" | "tachibot";
   kind: WatchKind;
   /** One-line summary — what the reviewer reads and repeat detection keys on. */
   text: string;

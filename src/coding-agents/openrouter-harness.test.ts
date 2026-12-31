@@ -145,9 +145,11 @@ describe("codex OpenRouter harness", () => {
     const write = buildOpenRouterHarnessCommand("codex", argsFor({ mode: "write" }), codexEnv);
     expect(write.command.args).toEqual(expect.arrayContaining(["--sandbox", "workspace-write"]));
     expect(write.command.args).not.toContain("read-only");
+    expect(write.command.args).not.toContain("--skip-git-repo-check");
     const review = buildOpenRouterHarnessCommand("codex", argsFor({ mode: "review" }), codexEnv);
     expect(review.command.args).toEqual(expect.arrayContaining(["--sandbox", "read-only"]));
     expect(review.command.args).not.toContain("workspace-write");
+    expect(review.command.args).toContain("--skip-git-repo-check");
   });
 
   it("emits no hermes flags", () => {

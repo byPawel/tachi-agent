@@ -33,13 +33,15 @@ function changed(file: string, ms: number, signal: AbortSignal): Promise<void> {
  * Follow a JSONL file (poll-based: fs.watch is unreliable across editors/FSes).
  * Starts `backfillBytes` before the end so the watcher has some context.
  */
-export async function tailClaudeTranscript(
+export { tailTranscript as tailClaudeTranscript };
+export async function tailTranscript(
   file: string,
   onEvent: (e: WatchEvent) => void,
   signal: AbortSignal,
   // whole session on start: screenshots make transcripts huge, and tachibot calls
   // from minutes ago can sit many MB back (parsing 64MB of JSONL takes well under a second)
   backfillBytes = 64 * 1024 * 1024,
+  parse = parseClaudeEntry,
 ): Promise<void> {
   let offset = -1;
   // the unfinished last line, as bytes: a read can end inside a multibyte character
@@ -80,7 +82,7 @@ export async function tailClaudeTranscript(
         for (const line of lines) {
           if (!line.trim()) continue;
           try {
-            for (const e of parseClaudeEntry(JSON.parse(line))) onEvent(e);
+            for (const e of parse(JSON.parse(line))) onEvent(e);
           } catch {
             // half-written or unknown line
           }

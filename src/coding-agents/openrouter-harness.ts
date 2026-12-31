@@ -89,6 +89,8 @@ function buildCodexCommand(args: OpenRouterHarnessArgs, env: NodeJS.ProcessEnv):
     "--json",
     "--color", "never",
     "--sandbox", args.mode === "write" ? "workspace-write" : "read-only",
+    // Same rule as the plain codex runner: only read-only runs may leave a git repo.
+    ...(args.mode === "write" ? [] : ["--skip-git-repo-check"]),
     "-C", args.cwd,
     "-c", 'model_provider="openrouter"',
     "-c", 'model_providers.openrouter.name="openrouter"',

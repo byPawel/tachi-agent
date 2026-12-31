@@ -351,6 +351,12 @@ The real pane, showing a staged session (`node scripts/watch-demo.mjs <dir>` wri
 tachi-agent watch --session <claude session id> --cwd <project>
 ```
 
+**Pi learning view:** When monitoring Pi, **CALLS** shows TachiBot calls. Press Tab or click **PI WATCH** to browse native tool calls, including Bash, Read and Edit. Select a call, inspect INPUT / OUTPUT, then click **Explain** or press Ctrl+L to ask your configured Watch reviewer about the command, result and side effects in CHAT. This shares context with that reviewer; it does not rerun the tool or send instructions to Pi. Ctrl+F searches the two feeds independently.
+
+**Pi:** `tachi-agent watch --agent pi --session-file /absolute/path/to/session.jsonl --open` follows that saved session. Inside Pi, `! tachi-agent watch --agent pi --open` uses `PI_SESSION_FILE` and checks `PI_SESSION_ID`. Omit `--open` to run in place. Orca splits next to `ORCA_TERMINAL_HANDLE`. The feed shows recorded activity across branches, not a reconstruction of current model context. It ignores system and thinking blocks. The configured reviewer can receive prompts, tool data and project memory; feedback stays in Watch for manual copying. No Claude hooks or pane input are used for Pi.
+
+Add `--plan` to open on the **PLAN** tab. This optional tab needs Python 3 and a local `~/.claude/plan_hud.py` supporting `--json --session ID`. It reads the same project pin and session tasks as the Claude HUD. Click any task to expand its steps, or click the progress header (Enter with empty input) to expand/collapse all. Scroll with the wheel or arrow keys. Choose All / Open / Done to filter steps. Click Ask on a task or click a step, type a question and press Enter to ask the configured Watch brain about that excerpt. Esc clears the selection when input is empty. At 100%, Clear dismisses the plan in both Watch and Claude without deleting the file. Newer plan activity supersedes an old pin. A plan nobody is working on is not shown as current: the tab says so and offers Show last plan. Folds and filters stay local to Watch. The tab refreshes every 2.5 seconds while visible.
+
 `--brain claude[:model] | codex | gemini | grok | driver[:name]` picks the second model.
 
 ### Terminals

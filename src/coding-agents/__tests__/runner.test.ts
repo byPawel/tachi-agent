@@ -44,6 +44,13 @@ describe("buildCodingAgentCommand", () => {
     expect(spec.args.at(-1)).toBe(task);
   });
 
+  it("lets codex run outside a git repo in review mode only", () => {
+    const argv = (mode?: "review" | "write") => buildCodingAgentCommand({ agent: "codex", task: "x", cwd: CWD, mode }).args;
+    expect(argv()).toContain("--skip-git-repo-check");
+    expect(argv("review")).toContain("--skip-git-repo-check");
+    expect(argv("write")).not.toContain("--skip-git-repo-check");
+  });
+
   it("maps Grok write mode to its workspace sandbox", () => {
     const spec = buildCodingAgentCommand({ agent: "grok", task: "fix it", cwd: CWD, mode: "write", maxTurns: 9 });
     expect(spec.args).toEqual(expect.arrayContaining(["--sandbox", "workspace", "--no-subagents", "--disallowed-tools", "Agent", "--always-approve", "--max-turns", "9"]));

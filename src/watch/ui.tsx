@@ -16,6 +16,7 @@ import { homedir } from "node:os";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Box, Text, measureElement, render, useApp, useInput, useStdout, type DOMElement, type Key } from "ink";
 import stringWidth from "string-width";
+import { clearFinished, planLines, togglePlan, usePlan, type PlanFilter } from "./plan.js";
 import wrapAnsi from "wrap-ansi";
 import { CardHeader, FollowUps, Shimmer, Spinner, TabBar, Tag, tabSpans, THEME, gauge, shortModel, sparkline, stepsLine, toolTimeoutMs, useFrame, type View } from "./components.js";
 import { confidenceMeter, councilPanel, councilPhases, parsePlanner, renderersFor, setPlannerSteps, setThoughtChain, toolCard, type PlannerStepInfo } from "./cards.js";
@@ -213,7 +214,7 @@ export function groupItems(cards: Card[]): Item[] {
       watchCards.push(c);
       continue;
     }
-    if (c.via === "tachibot") {
+    if (c.via === "tachibot" || c.source === 'pi') {
       current = { call: c, models: [], notes: [] };
       items.push(current);
       byKey.set(c.key, current);
@@ -615,8 +616,8 @@ export function chatLines(cards: Card[], asking: { question: string; since: numb
     lines.push({ text: `Watcher #${watcher + 1}  ${spin} thinking… ${Math.round((now - asking.since) / 1000)}s`, color: THEME.watcher, bar: THEME.watcher });
   }
   if (!lines.length) {
-    push("Ask the second brain anything — it sees the tachibot calls, what Claude did, and your project memory.", { dim: true });
-    push("Its answers and its own notes appear here. /send <text> sends to Claude; Tab goes back to the calls.", { dim: true });
+    push("Ask the second brain about recent activity and your project memory.", { dim: true });
+    push("Its answers and notes appear here. Tab goes back to the calls.", { dim: true });
   }
   return lines;
 }
@@ -775,7 +776,7 @@ function Row({ it, selected, reviewing, frame = 0, now = 0, inOpen = false, widt
     <Box height={1} overflow="hidden" backgroundColor={bg}>
       <Box flexGrow={1} flexShrink={1} overflow="hidden">
         <Text wrap="truncate-end">
-          <Text color={THEME.chat}>{selected ? "▸ " : "  "}</Text>
+          <Text color={THEME.chat}>{selected ? c.source === 'pi' && !c.via ? '│ ' : '▸ ' : '  '}</Text>
           {c.status === "running" ? <Spinner frame={frame} color={i.color} />
             : selected ? <Text color={THEME.note}>◉</Text>
             : <Text color={i.color}>{c.status === "ok" ? "●" : i.icon}</Text>}
@@ -834,7 +835,8 @@ function statsRow(width: number, parts: Array<[number, ReactNode]>): ReactNode {
   return <Text>{shown}</Text>;
 }
 
-function Header({ s, calls, width, status, view, chatCount, frame }: { s: WatchState; calls: Item[]; width: number; status?: Card; view: View; chatCount: number; frame: number }) {
+const EXPLAIN = ' Explain ^L ';
+function Header({ s, calls, counts, position, width, status, view, chatCount, frame }: { s: WatchState; calls: Item[]; position: number; counts: { calls: number; pi?: number }; width: number; status?: Card; view: View; chatCount: number; frame: number }) {
   const spark = sparkline(calls.slice(-16).map((i) => i.call?.ms ?? 0));
   const traced = s.tachibot.startsWith("connected");
   const errors = calls.filter((i) => i.call?.status === "error").length;
@@ -845,7 +847,7 @@ function Header({ s, calls, width, status, view, chatCount, frame }: { s: WatchS
       <Box justifyContent="space-between" height={1} overflow="hidden">
         <Box flexShrink={1} overflow="hidden">
           <Text bold wrap="truncate-end">
-            tachi-watch{width >= 60 ? <Text dimColor> · {s.session.slice(0, 8)}</Text> : null}
+            tachi-watch{s.agent === 'pi' ? ' · Pi · read-only' : ''}{width >= 60 ? <Text dimColor> · {s.session.slice(0, 8)}</Text> : null}
           </Text>
         </Box>
         <Box flexShrink={0}>
@@ -857,17 +859,18 @@ function Header({ s, calls, width, status, view, chatCount, frame }: { s: WatchS
         </Box>
       </Box>
       <Box height={1} overflow="hidden">{statsRow(width, [
+        [EXPLAIN.length, view === 'pi' && calls.length ? <Text key="explain" backgroundColor={THEME.pi} color="#0d1117" bold>{EXPLAIN}</Text> : null],
         // [text width, node] in priority order — whatever doesn't fit is left out, never cut
-        [String(calls.length).length + 6, <Text key="c"><Text color="#7ee787">{calls.length}</Text><Text dimColor> calls</Text></Text>],
+        view === 'pi' ? [`${position}/${calls.length} calls`.length, <Text key="pos" color={THEME.pi}>{position}/{calls.length} calls</Text>] : [String(calls.length).length + 6, <Text key="c"><Text color="#7ee787">{calls.length}</Text><Text dimColor> calls</Text></Text>],
         [errors ? String(errors).length + 7 : 0, errors ? <Text key="e" color="#ff7b72">{errors} errors</Text> : null],
         [fallbacks ? String(fallbacks).length + 10 : 0, fallbacks ? <Text key="f" color="#e3b341">{fallbacks} fallbacks</Text> : null],
         [String(notes).length + 6, <Text key="n"><Text color={notes ? "#e3b341" : "#8b949e"}>{notes}</Text><Text dimColor> notes</Text></Text>],
         [spark.length + 10, spark ? <Text key="s"><Text color={THEME.muted}>call time </Text><Text color="#56d364">{spark}</Text></Text> : null],
-        [traced ? 13 : 17, <Text key="m"><Text color={traced ? "#7ee787" : "#8b949e"}>{traced ? "●" : "○"}</Text><Text dimColor>{traced ? " model trace" : " model trace off"}</Text></Text>],
+        [traced ? 13 : 17, s.agent === 'pi' ? null : <Text key="m"><Text color={traced ? "#7ee787" : "#8b949e"}>{traced ? "●" : "○"}</Text><Text dimColor>{traced ? " model trace" : " model trace off"}</Text></Text>],
         [s.memory.length + 2, <Text key="mem"><Text color="#7ee787">●</Text><Text dimColor> {s.memory}</Text></Text>],
       ])}</Box>
       {status ? <Text dimColor wrap="truncate-end">{status.output}</Text> : null}
-      <TabBar view={view} calls={calls.length} chat={chatCount} prompts={s.techniques?.length} memory={s.memoryList.length} busy={!!s.asking} />
+      <TabBar view={view} {...counts} chat={chatCount} prompts={s.techniques?.length} memory={s.memoryList.length} busy={!!s.asking} />
     </Box>
   );
 }
@@ -879,7 +882,7 @@ const CHAT_W = 48;
 
 export const START_SUGGESTIONS = [
   "what did we decide in this session so far?",
-  "anything in memory Claude is ignoring?",
+  "anything in memory the agent is ignoring?",
   "summarise the last council",
 ];
 
@@ -899,15 +902,15 @@ function StartPage({ s, width, calls, height = 99 }: { s: WatchState; width: num
   const box = { borderStyle: "round" as const, borderColor: "#8b949e", paddingX: 1, flexDirection: "column" as const, flexShrink: 0 };
   // A short pane shows fewer sections, never squeezed ones: each is taken only if all its rows
   // (gap included) still fit. The ready check always shows; then the session, TRY, MEMORY, the legend.
-  const TAGLINE = "second brain beside Claude — every tachibot call in full, checked against your memory";
+  const TAGLINE = s.agent === 'pi' ? 'Pi · session activity and review · no messages sent' : "second brain beside Claude — every tachibot call in full, checked against your memory";
   // (Rows are counted, not clipped: Ink does not clip a row that has its own overflow box.)
   const titleRows = 1 + Math.ceil(TAGLINE.length / Math.max(20, Math.min(width, 90))) + 1; // name, tagline, gap
   const showTitle = 1 + titleRows + 8 <= height;
   const checks = [
-    check(true, "Claude session", s.session.slice(0, 8)),
-    check(traced ? true : "warn", "tachibot trace", traced ? "connected · models live" : s.tachibot),
+    check(true, s.agent === 'pi' ? 'Pi session' : 'Claude session', s.session.slice(0, 8)),
+    s.agent === 'pi' ? check(true, 'Pi transcript', `${s.piTokens ?? 0} input + output tokens`) : check(traced ? true : "warn", "tachibot trace", traced ? "connected · models live" : s.tachibot),
     check(true, "memory", s.memory),
-    check(s.target || s.hooks ? true : "warn", "send to Claude", s.target ? `pane ${s.target.slice(0, 12)}` : s.hooks ? "Claude Code hooks" : "copy/paste · watch --install-hooks"),
+    s.agent === 'pi' ? check(true, 'read-only', 'manual copy/paste') : check(s.target || s.hooks ? true : "warn", "send to Claude", s.target ? `pane ${s.target.slice(0, 12)}` : s.hooks ? "Claude Code hooks" : "copy/paste · watch --install-hooks"),
     check(true, "brain", s.brain),
   ].slice(0, Math.max(0, height - 1 - (showTitle ? titleRows : 0) - 3));
   let used = 1 + (showTitle ? titleRows : 0) + 3 + checks.length;
@@ -963,7 +966,7 @@ function StartPage({ s, width, calls, height = 99 }: { s: WatchState; width: num
         ))}
       </Box> : null}
       {showLegend ? <Box borderStyle="round" borderColor="#8b949e" borderDimColor paddingX={1} flexDirection="column" flexShrink={0}>
-        <Text dimColor wrap="truncate-end"><Text bold color="#f0f6fc">Tab</Text> calls ⇄ chat  <Text bold color="#f0f6fc">^G</Text> home  <Text bold color="#f0f6fc">^S</Text> send  <Text bold color="#f0f6fc">^B</Text> details  <Text bold color="#f0f6fc">@claude</Text> text → Claude</Text>
+        <Text dimColor wrap="truncate-end"><Text bold color="#f0f6fc">Tab</Text> calls ⇄ chat  <Text bold color="#f0f6fc">^G</Text> home  <Text bold color="#f0f6fc">^B</Text> details  {s.agent === 'pi' ? 'read-only' : '^S send · @claude text → Claude'}</Text>
         <Text dimColor wrap="truncate-end"><Text color="#7ee787">✓</Text> ok  <Text color="#ff7b72">✗</Text> error  <Text color="#e3b341">↳</Text> fell back  <Text color="#e3b341">●</Text> brain notes  <Text color="#56d364">◆</Text> model calls</Text>
       </Box> : null}
     </Box>
@@ -1165,12 +1168,14 @@ function MemoryView({ cwd, files, sel, off, width, rows, dokoroSearch, focus, fo
 
 /** Every key, per tab — the help overlay renders from this so it cannot drift from what works. */
 export const KEYS: Record<View | "all", Array<[string, string]>> = {
-  all: [["Tab / Shift+Tab", "next / previous tab (HOME → CALLS → CHAT → PROMPTS → MEMORY)"], ["click", "a tab, a call, a file, a technique, a pane"], ["^Y", "copy the open call / file / last answer"], ["^P · ^K", "pin the open call to the top · export it as markdown (dokoro/daily)"], ["^O", "mark the open call, open another: compare side by side (Esc ends)"], ["[ ]", "MODELS tab: flip between the models' answers"], ["^N", "solo chat: hide the brain's notes"], ["drag", "select text: copied, and attached to your next question (Esc drops)"], ["^X", "terminal select mode (Esc returns)"], ["click a link", "opens in Chrome (TACHI_BROWSER to change)"], ["Esc", "back out one layer — typed text, then the tab → HOME"], ["^F", "search every call output, hits marked in the card (CHAT: the conversation)"], ["^T", "compact / normal density"], ["?", "this help"], ["^S · ^E", "send / edit the brain's proposal to Claude"], ["@claude <text>", "send your own text to Claude"], ["^C", "quit"]],
+  pi: [['↑↓ · G', 'pick a Pi tool call · follow newest'], ['INPUT / OUTPUT', 'click to inspect the arguments or result'], ['^L · Explain', 'ask the configured reviewer to teach this call in CHAT; never rerun it'], ['^F', 'search Pi tools only']],
+  all: [["Tab / Shift+Tab", "next / previous tab (HOME → CALLS → CHAT → PLAN → PROMPTS → MEMORY)"], ["click", "a tab, a call, a file, a technique, a pane"], ["^Y", "copy the open call / file / last answer"], ["^P · ^K", "pin the open call to the top · export it as markdown (dokoro/daily)"], ["^O", "mark the open call, open another: compare side by side (Esc ends)"], ["[ ]", "MODELS tab: flip between the models' answers"], ["^N", "solo chat: hide the brain's notes"], ["drag", "select text: copied, and attached to your next question (Esc drops)"], ["^X", "terminal select mode (Esc returns)"], ["click a link", "opens in Chrome (TACHI_BROWSER to change)"], ["Esc", "back out one layer — typed text, then the tab → HOME"], ["^F", "search every call output, hits marked in the card (CHAT: the conversation)"], ["^T", "compact / normal density"], ["?", "this help"], ["^S · ^E", "send (Pi: stage only) / edit the brain's proposal"], ["@claude <text>", "send to Claude (Pi: draft only)"], ["^C", "quit"]],
+  plan: [["click", "toggle a task or expand/collapse all"], ["Enter", "expand/collapse all (empty input)"], ["↑↓ / wheel", "scroll the plan"]],
   home: [["↑↓", "open the calls"], ["1-3", "ask a suggested question"]],
   calls: [["←→", "split: focus list · card · chat (keys act on the focused pane)"], ["↑↓", "move in the focused pane (list: select · card: line · chat: scroll)"], ["g / G", "top / end of the focused pane (input empty)"], ["PgUp/PgDn", "scroll the card a page"], ["wheel", "scrolls the pane under the pointer"], ["^B", "behind the scenes (model calls)"], ["/label <name>", "name this question group"], ["/layout auto|split|stack", "columns"], ["Enter", "ask the brain about this call"]],
   chat: [["↑↓ PgUp/PgDn", "scroll — scrolling up pauses, ↓ to the end resumes"], ["1-3", "ask a follow-up"], ["Enter", "ask the brain"]],
   memory: [["click", "open a file · focus a pane"], ["^Y", "copy the file"], ["^O", "jump to the next heading"], ["^R", "raw markdown ⇄ reader"], ["←→ / Enter", "focus the file list or the document"], ["↑↓", "pick a file · or scroll the document"], ["PgUp/PgDn", "scroll a page"], ["g / G", "top / end"], ["wheel", "scrolls the document"]],
-  prompts: [["type", "rank techniques for your task"], ["↑↓", "pick"], ["←→", "category"], ["^O", "core only"], ["^R", "codex picks the best 3"], ["Enter", "propose applying it to Claude"], ["^Y", "copy the name"], ["Esc", "clear every filter"]],
+  prompts: [["type", "rank techniques for your task"], ["↑↓", "pick"], ["←→", "category"], ["^O", "core only"], ["^R", "codex picks the best 3"], ["Enter", "draft a proposal"], ["^Y", "copy the name"], ["Esc", "clear every filter"]],
 };
 
 function HelpView({ view, width }: { view: View; width: number }) {
@@ -1299,7 +1304,7 @@ function PromptsView({ list, total, from, sel, query, width, rows, categories, c
       <Text bold color={THEME.ok}>EXAMPLE</Text>
       {wrap(t.example, detailW - 4).map((l, i) => <Text key={`e${i}`} color={THEME.muted}>{l}</Text>)}
       <Text> </Text>
-      <Text color={THEME.muted} wrap="wrap">Enter → proposes to Claude: apply {t.name} to {query.trim() ? `“${query.trim()}”` : "your last question"} (you approve with ^S)</Text>
+      <Text color={THEME.muted} wrap="wrap">Enter → draft: apply {t.name} to {query.trim() ? `“${query.trim()}”` : "your last question"} (you approve with ^S)</Text>
     </Box>
   ) : <Text color={THEME.muted}>no technique matches — try other words</Text>;
   return side ? <Box flexDirection="row" gap={1}>{listNode}{detail}</Box> : <Box flexDirection="column">{listNode}{detail}</Box>;
@@ -1311,9 +1316,25 @@ function App({ controller }: { controller: WatchController }) {
   const { stdout } = useStdout();
   const [input, setInput] = useState("");
   const [editing, setEditing] = useState(false);
-  const [sel, setSel] = useState<number | null>(null); // null = follow newest
+  const [callSel, setCallSel] = useState<number | null>(null); // null = follow newest
+  const [piSel, setPiSel] = useState<number | null>(null);
+  const [piDetails, setPiDetails] = useState(true);
   // opens on the home page; Tab / arrows leave it, ^G comes back
-  const [view, setView] = useState<View>("home");
+  const [view, setView] = useState<View>(s.startPlan ? 'plan' : s.agent === 'pi' ? 'calls' : 'home');
+  const [sel, setSel] = view === 'pi' ? [piSel, setPiSel] as const : [callSel, setCallSel] as const;
+  const inFeed = view === 'calls' || view === 'pi';
+  const planSession = s.agent === 'pi' ? `pi-${s.session}` : s.session;
+  const plan = usePlan(view === 'plan', s.cwd, planSession);
+  const [planFilter, setPlanFilter] = useState<PlanFilter>('All');
+  const [excerpt, setExcerpt] = useState('');
+  const [showIdle, setShowIdle] = useState(false);
+  useEffect(() => {
+    plan.setOpened(new Set());
+    plan.setOffset(0);
+    setPlanFilter('All');
+    setExcerpt('');
+    setShowIdle(false);
+  }, [plan.snapshot.id]);
   const [chatOff, setChatOff] = useState(0); // lines scrolled up from the bottom
   const pausedAt = useRef<number | null>(null);
   const escAt = useRef<{ at: number; view: View } | null>(null);
@@ -1411,7 +1432,9 @@ function App({ controller }: { controller: WatchController }) {
 
   // card scroll is remembered per call: going back to a call returns to where you were
   const [offsets, setOffsets] = useState<Record<string, number>>({});
-  const [focusPane, setFocusPaneRaw] = useState<"list" | "card" | "chat">("card");
+  const callFocus = useState<'list' | 'card' | 'chat'>('card');
+  const piFocus = useState<'list' | 'card' | 'chat'>('list');
+  const [focusPane, setFocusPaneRaw] = view === 'pi' ? piFocus : callFocus;
   // focus moves are animated: the newly focused border pulses for ~0.6s
   const [focusAt, setFocusAt] = useState(0);
   const setFocusPane = (f: "list" | "card" | "chat" | ((p: "list" | "card" | "chat") => "list" | "card" | "chat")) => {
@@ -1432,8 +1455,8 @@ function App({ controller }: { controller: WatchController }) {
   }, [stdout]);
 
   // each tab keeps its own search: CALLS and CHAT never filter each other
-  const [queries, setQueries] = useState<{ calls: string; chat: string }>({ calls: "", chat: "" });
-  const qKey: "calls" | "chat" = view === "chat" ? "chat" : "calls";
+  const [queries, setQueries] = useState({ calls: '', pi: '', chat: '' });
+  const qKey = view === 'chat' || view === 'pi' ? view : 'calls';
   const query = queries[qKey];
   const setQuery = (f: string | ((q: string) => string)) =>
     setQueries((all) => ({ ...all, [qKey]: typeof f === "function" ? f(all[qKey]) : f }));
@@ -1441,10 +1464,21 @@ function App({ controller }: { controller: WatchController }) {
   const [compactPref, setCompactPref] = useState<boolean | null>(null);
   const [help, setHelp] = useState(false); // ?: key help
   const [searching, setSearching] = useState(false);
-  const allItems = useMemo(() => groupItems(s.cards), [s.cards]);
-  const items = useMemo(() => filterItems(allItems, queries.calls), [allItems, queries.calls]);
+  // Group first so each call keeps its own reviewer notes. Prompt text stays in question headers.
+  const feeds = useMemo(() => {
+    const grouped = groupItems(s.cards);
+    if (s.agent !== 'pi') return { calls: grouped, pi: [] as Item[] };
+    return {
+      calls: grouped.filter(i => !i.call || i.call.via === 'tachibot'),
+      pi: grouped.filter(i => i.call?.source === 'pi' && i.call.type === 'tool' && !i.call.via),
+    };
+  }, [s.cards, s.agent]);
+  const counts = { calls: feeds.calls.filter(i => i.call).length, pi: s.agent === 'pi' ? feeds.pi.length : undefined };
+  const allItems = view === 'pi' ? feeds.pi : feeds.calls;
+  const feedQuery = view === 'pi' ? queries.pi : queries.calls;
+  const items = useMemo(() => filterItems(allItems, feedQuery), [allItems, feedQuery]);
   const calls = items.filter((i) => i.call);
-  const idx = items.length === 0 ? -1 : sel === null ? followIndex(items) : Math.min(sel, items.length - 1);
+  const idx = sel === null ? (view === 'pi' ? items.length - 1 : followIndex(items)) : Math.min(sel, items.length - 1);
   // a status line shows for 8s, then gives its row back
   const lastStatusCard = [...s.cards].reverse().find((c) => c.type === "status");
   const lastStatus = lastStatusCard && Date.now() - lastStatusCard.ts < STATUS_MS ? lastStatusCard : undefined;
@@ -1476,7 +1510,7 @@ function App({ controller }: { controller: WatchController }) {
   const nowMs = Date.now();
   // animate while something runs, a note pulses, or an answer types itself in
   const anyRunning = s.reviewing || !!s.asking
-    || s.cards.some((c) => (c.status === "running" && (c.via === "tachibot" || c.type === "span"))
+    || s.cards.some((c) => (c.status === 'running' && (c.via === 'tachibot' || c.type === 'span' || c.source === 'pi'))
       || (c.type === "note" && nowMs - c.ts < PULSE_MS)
       || (c.type === "answer" && nowMs - c.ts < TYPE_MS))
     || selectMode
@@ -1504,6 +1538,8 @@ function App({ controller }: { controller: WatchController }) {
 
   // every card opens on OUTPUT
   const currentKey = current?.call?.key;
+  // In CHAT keep follow-ups on the Pi call that was explained, not a CALLS selection.
+  const questionKey = view === 'chat' && s.agent === 'pi' ? answers.at(-1)?.about ?? currentKey : currentKey;
   useEffect(() => { setCardTab("OUTPUT"); setModelIdx(0); }, [currentKey]);
   const offKey = current?.call?.key ?? current?.loose?.key ?? "";
   const offset = offsets[offKey] ?? 0;
@@ -1537,12 +1573,18 @@ function App({ controller }: { controller: WatchController }) {
     : proposalLines.length > 3 ? [...proposalLines.slice(0, 2), `${proposalLines[2].slice(0, Math.max(0, width - 26))}… (^S: read all)`] : proposalLines;
   const proposalRows = s.proposal ? 3 + proposalShown.length : 0;
   // the input wraps onto up to 3 lines (the newest text stays visible)
-  const promptLabel = editing ? "edit › " : view === "prompts" ? "task › " : view === "memory" ? "ask › " : s.asking ? "ask (answering…) › " : view === "chat" ? "ask › " : view === "home" ? "ask › " : "ask about this call › ";
+  const promptLabel = editing ? "edit › " : view === 'plan' && excerpt ? 'ask selection › ' : view === "prompts" ? "task › " : view === "memory" || view === "plan" ? "ask › " : s.asking ? "ask (answering…) › " : view === "chat" ? "ask › " : view === "home" ? "ask › " : "ask about this call › ";
   const wrappedInput = wrap(input.replace(/\n/g, " ⏎ ") || " ", Math.max(10, size.cols - promptLabel.length - 2));
   const inputLines = wrappedInput.slice(-3);
-  const bodyRows = rows - (lastStatus ? 4 : 3) /* header */ - inputLines.length - 1 /* hints */ - ((searching || query) && (view === "calls" || view === "chat") ? 1 : 0) - proposalRows - (attached ? 1 : 0);
+  const bodyRows = rows - (lastStatus ? 4 : 3) /* header */ - inputLines.length - 1 /* hints */ - ((searching || query) && (inFeed || view === 'chat') ? 1 : 0) - proposalRows - (attached ? 1 : 0);
 
   const page = Math.max(4, bodyRows - 6);
+  const outline = useMemo(() => planLines(plan.snapshot, plan.opened, width, planFilter, showIdle), [plan.snapshot, plan.opened, width, planFilter, showIdle]);
+  const planHeight = Math.max(1, bodyRows - 4 - (excerpt ? 1 : 0));
+  const planMax = Math.max(0, outline.lines.length - planHeight);
+  const planTop = Math.min(plan.offset, planMax);
+  const scrollPlan = (n: number) => plan.setOffset(Math.max(0, Math.min(planMax, planTop + n)));
+  const toggleAll = () => { plan.setOffset(0); if (outline.hidden) { setShowIdle(true); return; } plan.setOpened(new Set(outline.all ? [] : outline.headings)); };
   // --- keys: one ordered stack of layers. The first layer that handles a key consumes it,
   // so a tab never sees a key an overlay, the proposal or search already took.
   type Layer = (ch: string, key: Key) => boolean;
@@ -1574,7 +1616,14 @@ function App({ controller }: { controller: WatchController }) {
   // the help overlay owns every key while open
   const helpLayer: Layer = (ch, key) => help && did(() => (key.escape || ch === "?") && setHelp(false));
 
+  const explainPi = () => {
+    if (view !== 'pi' || !current?.call || searching || editing || s.asking || help) return;
+    if (input.trim()) { setToast({text: 'Finish your draft before asking for an explanation', at: Date.now()}); return; }
+    void controller.ask(`Explain this Pi ${current.call.title} call for someone learning. Break down the important arguments or flags, interpret the observed result (${current.call.status}), flag side effects, and suggest one safe check. Distinguish evidence from guesses. Do not execute anything.`, current.call.key);
+    setChatOff(0); setView('chat');
+  };
   const globalLayer: Layer = (ch, key) => {
+    if (view === 'pi' && key.ctrl && ch === 'l') return did(explainPi);
     if (key.ctrl && ch === "x") return did(() => setSelectMode((v) => !v));
     if (key.ctrl && ch === "n" && (view === "chat" || threeCol)) return did(() => setChatSolo((v) => !v));
     // ^P pins / unpins the open call · ^K exports it as markdown
@@ -1638,7 +1687,7 @@ function App({ controller }: { controller: WatchController }) {
           setSel(null);
         }
         // Tab forward, Shift+Tab back — a ring
-        const ring: View[] = ["home", "calls", "chat", "prompts", "memory"];
+        const ring = tabSpans(counts.calls, chatCount, s.techniques?.length, s.memoryList.length, counts.pi).map(t => t.view);
         setView((v) => ring[(ring.indexOf(v) + (key.shift ? ring.length - 1 : 1)) % ring.length]);
       });
     }
@@ -1660,10 +1709,27 @@ function App({ controller }: { controller: WatchController }) {
   const askSuggestion: Layer = (ch) =>
     !typing && /^[1-3]$/.test(ch) && did(() => { setView("chat"); controller.handleLine(START_SUGGESTIONS[Number(ch) - 1]); });
   const askFollowUp: Layer = (ch) =>
-    !typing && /^[1-3]$/.test(ch) && !!followups[Number(ch) - 1] && did(() => { setChatOff(0); controller.handleLine(followups[Number(ch) - 1], current?.call?.key); });
+    !typing && /^[1-3]$/.test(ch) && !!followups[Number(ch) - 1] && did(() => { setChatOff(0); controller.handleLine(followups[Number(ch) - 1], questionKey); });
 
   // each tab's own keys
   const tabLayers: Record<View, Layer> = {
+    pi: (ch, key) => {
+      if (!wide && key.return && !typing && current) return did(() => setPiDetails(v => !v));
+      return tabLayers.calls(ch, key);
+    },
+    plan: (_, key) => {
+      if (!typing && key.escape && excerpt) return did(() => setExcerpt(''));
+      if (!typing && key.return) return did(toggleAll);
+      if (!editing && key.return && excerpt && input.trim() && !input.trim().startsWith('/') && !input.trim().startsWith('@claude')) {
+        return did(() => {
+          if (s.asking) { setToast({text: 'Wait for the current answer', at: Date.now()}); return; }
+          void controller.ask(input.trim(), undefined, excerpt);
+          setInput(''); setExcerpt(''); setChatOff(0); setView('chat');
+        });
+      }
+      if (key.upArrow || key.downArrow || key.pageUp || key.pageDown) return did(() => scrollPlan(key.upArrow ? -1 : key.downArrow ? 1 : key.pageUp ? -page : page));
+      return false;
+    },
     home: (ch, key) => {
       if ((key.upArrow || key.downArrow) && items.length) return did(() => { setSel(null); setView("calls"); });
       return askSuggestion(ch, key);
@@ -1793,7 +1859,7 @@ function App({ controller }: { controller: WatchController }) {
           setView("chat");
           setChatOff(0);
         }
-        if (!controller.handleLine(line, current?.call?.key)) exit();
+        if (!controller.handleLine(line, questionKey)) exit();
       });
     }
     if (key.backspace || key.delete) return did(() => setInput((v) => v.slice(0, -1)));
@@ -1815,6 +1881,19 @@ function App({ controller }: { controller: WatchController }) {
     const btn = Number(m[1]);
     const x = Number(m[2]);
     const y = Number(m[3]);
+    // In a stacked Pi pane the history is a real list, not part of the output scroller.
+    if (!wide && view === 'pi' && !help && items.length) {
+      const row = y - headerH.current - 1;
+      if (row === 0 && btn === 0 && m[0].endsWith('M')) return did(() => setPiDetails(v => !v));
+      const target = listClicks.current.targets[row - 1];
+      if (target !== undefined) {
+        if (btn === 0 && m[0].endsWith('M')) return did(() => {
+          setSel(target === items.length - 1 ? null : target);
+          setPiDetails(true);
+        });
+        if (btn === 64 || btn === 65) return did(() => setSel(btn === 64 ? Math.max(0, idx - 1) : idx + 1 >= items.length - 1 ? null : idx + 1));
+      }
+    }
     if (btn === 0 && m[0].endsWith("M")) pressAt.current = { x, y };
     if (btn === 32) return pressAt.current ? did(() => setDragTo({ x, y })) : true; // dragging with the left button
     if (btn === 0 && m[0].endsWith("m")) {
@@ -1829,6 +1908,27 @@ function App({ controller }: { controller: WatchController }) {
       }
       return true;
     }
+    if (view === "plan" && y > headerH.current) {
+      if (help) return true;
+      if (btn === 64 || btn === 65) return did(() => scrollPlan(btn === 64 ? -3 : 3));
+      if (btn !== 0) return true;
+      const row = y - headerH.current - 1;
+      if (row < 2) return did(toggleAll);
+      if (row === 2) {
+        const button = outline.controls.find(c => x >= c.from && x <= c.to)?.label;
+        if (button === 'Clear') return did(() => clearFinished(s.cwd, planSession, ok => setToast({text: ok ? 'Cleared from Watch · file kept' : 'Could not clear · check plan progress', at: Date.now()})));
+        if (button === 'Open' || button === 'Done' || button === 'All') return did(() => { setPlanFilter(button); plan.setOffset(0); });
+        if (button === 'Hide') return did(() => { setShowIdle(false); setExcerpt(''); plan.setOffset(0); });
+        return button ? did(toggleAll) : true;
+      }
+      if (row >= 3 + planHeight) return true;
+      const line = outline.lines[planTop + row - 3];
+      if (!line) return true;
+      const target = line.target;
+      if (!target || (line.first && x >= 5 && x <= 9)) return did(() => setExcerpt(old => old === line.excerpt ? '' : line.excerpt));
+      return did(() => plan.setOpened(opened => togglePlan(opened, target)));
+      return true;
+    }
     // a click on a link in the MEMORY document opens it in the browser
     if (btn === 0 && view === "memory") {
       const lz = linkZones.current;
@@ -1837,6 +1937,7 @@ function App({ controller }: { controller: WatchController }) {
       const hit = lz.zones.find((z) => z.row === row && col >= z.from && col < z.to);
       if (hit) return did(() => { openUrl(hit.url); setToast({ text: `↗ opened in ${process.env.TACHI_BROWSER ?? "Chrome"} · ${hit.url.slice(0, 60)}`, at: Date.now() }); });
     }
+    if (view === 'pi' && btn === 0 && m[0].endsWith('M') && y === 2 && x <= EXPLAIN.length && current?.call) return did(explainPi);
     // a click on an accordion header toggles it: a card section, "behind the scenes", a MEMORY group
     if (btn === 0 && m[0].endsWith("M")) {
       const row = screenNow()[y - 1] ?? "";
@@ -1865,7 +1966,7 @@ function App({ controller }: { controller: WatchController }) {
     // a left click (press) focuses the pane under the pointer; other clicks/drags are swallowed
     if (btn === 0 && m[0].endsWith("M") && Number(m[3]) === headerH.current) {
       // the tab bar: click a tab to open it
-      const hit = tabSpans(calls.length, chatCount, s.techniques?.length, s.memoryList.length).find((t) => x >= t.from && x <= t.to);
+      const hit = tabSpans(counts.calls, chatCount, s.techniques?.length, s.memoryList.length, counts.pi).find((t) => x >= t.from && x <= t.to);
       return hit ? did(() => { setHelp(false); setView(hit.view); }) : true;
     }
     if (btn === 0 && m[0].endsWith("M")) {
@@ -1899,7 +2000,7 @@ function App({ controller }: { controller: WatchController }) {
     // which region: in the split, list | card | chat by column; otherwise the current tab
     const region = view === "memory" ? "memory" : wide && view !== "chat" && view !== "prompts" && view !== "home"
       ? x <= listW + 1 ? "list" : threeCol && x > size.cols - chatW - 1 ? "chat" : "card"
-      : view === "chat" ? "chat" : view === "prompts" ? "prompts" : view === "calls" ? "card" : "none";
+      : view === "chat" ? "chat" : view === "prompts" ? "prompts" : inFeed ? "card" : "none";
     if (region === "list") return did(() => { setSel(dir < 0 ? Math.max(0, (idx < 0 ? 0 : idx) - 1) : idx + 1 >= items.length ? null : idx + 1); });
     if (region === "card") return did(() => setOffset((o) => Math.max(0, o + dir * step)));
     if (region === "chat") return did(() => setChatOff((o) => Math.max(0, o - dir * step)));
@@ -2008,7 +2109,7 @@ function App({ controller }: { controller: WatchController }) {
     const tabBody = byTab[activeTab].filter((l) => !l.section || l.section === "STEPS"); // the tab names the part
     const detail = dense ? tabBody.filter((l) => l.text !== "") : tabBody;
     // a CALLS search marks its matches in the open card
-    const hitWords = queries.calls.trim() ? queries.calls.trim().split(/\s+/).filter((x) => x.length > 1) : [];
+    const hitWords = feedQuery.trim() ? feedQuery.trim().split(/\s+/).filter((x) => x.length > 1) : [];
     const maxOffset = Math.max(0, detail.length - detailRoom);
     cardMax.current = maxOffset;
     const off = Math.min(offset, maxOffset);
@@ -2032,7 +2133,7 @@ function App({ controller }: { controller: WatchController }) {
             ...tokenTags(it),
             ...(c.status === "running" ? [{ label: gauge(nowMs - c.ts, toolTimeoutMs(c.title)), color: "#e3b341" }] : []),
             // no model to name: say why, where the model would be
-            ...(!modelsOf(it).length && c.status !== "running" && !s.tachibot.startsWith("connected") ? [{ label: "model unknown · trace off", color: "#e3b341" }] : []),
+            ...(c.source !== 'pi' && !modelsOf(it).length && c.status !== "running" && !s.tachibot.startsWith("connected") ? [{ label: "model unknown · trace off", color: "#e3b341" }] : []),
             // the title names the first model; the others follow as tags
             ...modelsOf(it).slice(1, 4).map((m) => ({ label: m, color: "#56d364" })),
             ...(it.notes.some((n) => n.type === "note") ? [{ label: `● ${it.notes.filter((n) => n.type === "note").length}`, color: "#e3b341" }] : []),
@@ -2118,7 +2219,7 @@ function App({ controller }: { controller: WatchController }) {
       <Box key={`g${g.key}${g.start}`} height={1} overflow="hidden">
         <Box flexGrow={1} flexShrink={1} overflow="hidden">
           <Text wrap="truncate-end">
-            <Text color={open ? THEME.chat : THEME.muted}>{open ? "▾ " : "▸ "}</Text>
+            <Text color={open ? THEME.chat : THEME.muted}>{view === 'pi' ? 'Q · ' : open ? '▾ ' : '▸ '}</Text>
             <Text color={open ? THEME.chat : THEME.text} bold={open}>{g.label}</Text>
           </Text>
         </Box>
@@ -2145,17 +2246,35 @@ function App({ controller }: { controller: WatchController }) {
   let body: ReactNode;
   if (help) {
     body = <HelpView view={view} width={width} />;
+  } else if (view === "plan") {
+    body = <Box flexDirection="column" width={width}>
+      <Text bold wrap="truncate-end"><Text backgroundColor={THEME.plan} color="#0d1117"> PLAN </Text>  {plan.snapshot.activity && plan.snapshot.visible !== false && <Text color={plan.snapshot.activity === 'Claude working' ? THEME.ok : plan.snapshot.activity === 'Claude waiting' ? THEME.note : THEME.muted}>● {plan.snapshot.activity}  </Text>}{outline.title}</Text>
+      <Text color={outline.total && outline.done === outline.total ? THEME.ok : THEME.plan} wrap="truncate-end">{outline.total ? outline.progress : 'Waiting for a new plan…'}</Text>
+      <Text wrap="truncate-end">{outline.controls.map(c => <Text key={c.label}><Text bold color={c.label === planFilter ? '#0d1117' : c.label === 'Clear' ? THEME.ok : THEME.chat} backgroundColor={c.label === planFilter ? THEME.plan : THEME.tagBg}>{c.text}</Text>{' '}</Text>)}</Text>
+      {outline.total > 0 && !outline.lines.length && <Text dimColor>No matching steps · choose All</Text>}
+      {outline.lines.slice(planTop, planTop + planHeight).map((line, i) => (
+        <Text key={i} backgroundColor={line.excerpt === excerpt ? THEME.selected : undefined} color={line.state === 'done' ? THEME.ok : line.state === 'active' ? THEME.note : THEME.text} wrap="truncate-end">
+          {line.prefix}{line.target && line.first && <Text color={THEME.chat} backgroundColor={THEME.tagBg}> Ask </Text>}{line.target && line.first ? ' ' : ''}<Text bold={!!line.target}>{line.text}</Text>
+        </Text>
+      ))}
+      {!!excerpt && <Text color={THEME.chat} wrap="truncate-end">↳ Ask · {excerpt.split('\n')[0]} · Esc clears</Text>}
+    </Box>;
   } else if (view === "memory") {
     body = <MemoryView cwd={s.cwd} files={s.memoryList} sel={Math.min(memSel, Math.max(0, s.memoryList.length - 1))} off={memOff} width={size.cols - 1} rows={bodyRows} dokoroSearch={s.dokoroSearch} focus={memFocus} focusColor={focusColor(THEME.memory)} onMax={(n) => { memMax.current = n; }} onRows={onRows} onLinks={(zones, left) => { linkZones.current = { zones, left }; }} raw={memRaw} folded={memFolded} onHeads={(h) => { memHeads.current = h; }} />;
   } else if (view === "prompts") {
     body = <PromptsView list={ranked} total={s.techniques?.length} from={s.techniquesFrom} sel={Math.min(promptSel, Math.max(0, ranked.length - 1))} query={input} width={size.cols - 1} rows={bodyRows} categories={categories} catIdx={catIdx} coreOnly={coreOnly} recommended={s.recommended} frame={frame} onRows={onRows} />;
-  } else if (view === "calls" && queries.calls && !items.length) {
+  } else if (inFeed && feedQuery && !items.length) {
     body = (
       <Box flexDirection="column" paddingTop={1}>
-        <Text color={THEME.note}>{`no calls match “${queries.calls}”`}</Text>
+        <Text color={THEME.note}>{`no calls match “${feedQuery}”`}</Text>
         <Text color={THEME.muted}>^F to edit the search · Esc clears it</Text>
       </Box>
     );
+  } else if (inFeed && s.agent === 'pi' && !calls.length) {
+    body = <Box flexDirection="column" height={bodyRows - 1} paddingX={1}>
+      <Text bold color={THEME.pi}>{view === 'pi' ? 'Waiting for Pi tool calls…' : 'No TachiBot calls yet.'}</Text>
+      <Text color={THEME.muted}>{view === 'pi' ? 'Inspect INPUT and OUTPUT, then click Explain to learn from the selected call.' : 'Tab → PI WATCH for Bash, Read, Edit and other Pi tools.'}</Text>
+    </Box>;
   } else if (view === "home" || (!items.length && view === "calls")) {
     body = <StartPage s={s} width={width} calls={calls} height={bodyRows - 1} />; // the frame stops one row short of the terminal
   } else if (wide && (view !== "chat" || threeCol)) {
@@ -2166,7 +2285,7 @@ function App({ controller }: { controller: WatchController }) {
       <Box flexDirection="row" gap={1} flexGrow={1}>
         <Box flexDirection="column" width={listW} flexShrink={0} overflow="hidden" borderStyle={focusPane === "list" ? "bold" : "round"} borderColor={focusPane === "list" ? focusColor(THEME.chat) : "#30363d"} paddingX={1}>
           <Text wrap="truncate-end">
-            {focusPane === "list" ? <Text backgroundColor={THEME.chat} color="#0d1117" bold>{` CALLS ${calls.length} `}</Text> : <Text bold color={THEME.calls}>CALLS {calls.length}</Text>}
+            {focusPane === "list" ? <Text backgroundColor={THEME.chat} color="#0d1117" bold>{` ${view === 'pi' ? 'PI WATCH' : 'CALLS'} ${calls.length} `}</Text> : <Text bold color={THEME.calls}>{view === 'pi' ? 'PI WATCH' : 'CALLS'} {calls.length}</Text>}
             {sel !== null && idx < items.length - 1 ? <Text color={THEME.note}>{`  ${items.slice(idx + 1).filter((i) => i.call).length} newer · G follows`}</Text> : null}
           </Text>
           {councilNode}
@@ -2186,7 +2305,7 @@ function App({ controller }: { controller: WatchController }) {
             }
             let day: string | undefined;
             for (const g of qgroups) {
-              const open = g === openGroup;
+              const open = view === 'pi' || g === openGroup;
               // the day, once per day: a list that spans midnight says which calls are today's
               const d = dayLabel((items[g.start].call ?? items[g.start].loose)!.ts, nowMs);
               if (d !== day) {
@@ -2270,6 +2389,23 @@ function App({ controller }: { controller: WatchController }) {
     );
   } else if (view === "chat") {
     body = chatNode(width, bodyRows);
+  } else if (view === 'pi' && current) {
+    // A one-call prompt must not hide earlier questions. Keep the selected row in view.
+    const fit = Math.min(items.length, Math.max(1, piDetails ? Math.min(bodyRows - 9, Math.floor(bodyRows * 0.4)) : bodyRows - 1));
+    const from = Math.max(0, Math.min(idx - Math.floor(fit / 2), items.length - fit));
+    const targets = Array.from({ length: fit }, (_, n) => from + n);
+    listClicks.current = { top: 0, targets };
+    body = (
+      <Box flexDirection="column">
+        <Text wrap="truncate-end">
+          <Text backgroundColor={THEME.tagBg} color={THEME.pi} bold>{piDetails ? ' ▾ Details ' : ' ▸ Details '}</Text>
+          <Text color={THEME.muted}>{`  ${from + 1}–${from + fit} of ${items.length} · `}</Text>
+          <Text color={THEME.chat}>{openGroup?.label ?? 'Pi tools'}</Text>
+        </Text>
+        {targets.map(k => rowNode(items[k], k, k === idx))}
+        {piDetails && cardNode(current, width, bodyRows - fit - 1)}
+      </Box>
+    );
   } else if (current) {
     // narrow: a few collapsed rows above the open call, then its card fills the rest
     const gStart = openGroup?.start ?? 0;
@@ -2292,16 +2428,16 @@ function App({ controller }: { controller: WatchController }) {
     // never taller than the terminal: an overflowing frame makes Ink reprint it below the old one
     <Box flexDirection="column" height={rows} overflow="hidden">
       <Box ref={headerRef} flexDirection="column" flexShrink={0}>
-        <Header s={s} calls={calls} width={size.cols - 1} status={lastStatus} view={view} chatCount={chatCount} frame={frame} />
+        <Header s={s} calls={calls} counts={counts} position={idx + 1} width={size.cols - 1} status={lastStatus} view={view} chatCount={chatCount} frame={frame} />
       </Box>
       <Box flexDirection="column" flexGrow={1} overflow="hidden">{body}</Box>
       {s.proposal ? (
         <Box borderStyle="round" borderColor="#e3b341" paddingX={1} flexDirection="column" flexShrink={0}>
-          <Text wrap="truncate-end"><Text bold color="#e3b341">⚠ to Claude?</Text><Text dimColor>{editing ? "  Enter send · Esc cancel" : reviewing === s.proposal ? (reviewFits ? "  all of it is shown · ^S send · ^E edit · Esc drop" : "  pane too short to show it all · ^E read/edit · Esc drop") : proposalLines.length > 3 ? "  ^S read all · ^E edit · Esc drop" : "  ^S send · ^E edit · Esc drop"}</Text></Text>
+          <Text wrap="truncate-end"><Text bold color="#e3b341">{s.agent === 'pi' ? 'Pi draft' : '⚠ to Claude?'}</Text><Text dimColor>{s.agent === 'pi' ? '  ^S stage in CHAT · ^E edit · Esc drop' : editing ? "  Enter send · Esc cancel" : reviewing === s.proposal ? (reviewFits ? "  all of it is shown · ^S send · ^E edit · Esc drop" : "  pane too short to show it all · ^E read/edit · Esc drop") : proposalLines.length > 3 ? "  ^S read all · ^E edit · Esc drop" : "  ^S send · ^E edit · Esc drop"}</Text></Text>
           {proposalShown.map((l, i) => <Text key={i}>{l || " "}</Text>)}
         </Box>
       ) : null}
-      {(searching || query) && (view === "calls" || view === "chat") ? (
+      {(searching || query) && (inFeed || view === 'chat') ? (
         <Box flexShrink={0}>
           <Text bold color="#d2a8ff">{searching ? "search › " : "filter › "}</Text>
           <Text>{query}</Text>
@@ -2315,7 +2451,7 @@ function App({ controller }: { controller: WatchController }) {
             <Text backgroundColor={THEME.chat} color="#0d1117" bold>{" 📎 SELECTION "}</Text>
             <Text color={THEME.muted}>{` ${attached.length.toLocaleString()} chars `}</Text>
             <Text color={THEME.text}>{`“${attached.replace(/\s+/g, " ").slice(0, 48)}${attached.length > 48 ? "…" : ""}”`}</Text>
-            <Text color={THEME.muted}>{"  copied · type a question + Enter → brain · "}</Text><Text color={THEME.chat}>{"@claude …"}</Text><Text color={THEME.muted}>{" → Claude · Esc drops"}</Text>
+            <Text color={THEME.muted}>{"  copied · type a question + Enter → brain · "}</Text><Text color={THEME.chat}>{s.agent === 'pi' ? 'read-only' : '@claude … → Claude'}</Text><Text color={THEME.muted}>{' · Esc drops'}</Text>
           </Text>
         </Box>
       ) : null}
@@ -2330,19 +2466,19 @@ function App({ controller }: { controller: WatchController }) {
       </Box>
       {dragTo ? <Text wrap="truncate-end"><Text backgroundColor={THEME.chat} color="#0d1117" bold>{" ✎ SELECTING "}</Text><Text color={THEME.text}>{"  release to copy · the text then rides along with your next question"}</Text></Text> : selectMode ? <Text wrap="truncate-end"><Text backgroundColor={THEME.memory} color="#0d1117" bold>{" ✎ SELECT "}</Text><Text color={THEME.text}>{"  drag to select · ⌘C copy · ⌘-click links · "}</Text><Text color={THEME.memory} bold>{"Esc / ^X"}</Text><Text color={THEME.muted}>{` back to scroll & click · auto in ${Math.max(0, Math.ceil((SELECT_MS - (nowMs - selectAt.current)) / 1000))}s`}</Text></Text> : toast && nowMs - toast.at < 2500 ? <Text color={THEME.ok} bold wrap="truncate-end">{toast.text}<Text color={THEME.muted} bold={false}>{toast.text.startsWith("✓ copied") ? "  · paste it anywhere" : ""}</Text></Text> : <Text dimColor wrap="truncate-end">
         <Text color="#79c0ff">{view}</Text>
-        {view === "calls" ? (sel === null
+        {inFeed ? (sel === null
           ? <Text color={THEME.ok}> ● following</Text>
           : <Text color={THEME.note}> ○ pinned · ↓ to end follows</Text>) : null}
-        {view === "memory"
+        {view === 'pi' ? ` · ↑↓ / wheel on list${wide ? '' : ' · Enter details'} · g first · G latest · ^F search · ^L explain` : view === "plan" ? " · Click task to fold · Ask or click step · ↑↓ scroll" : view === "memory"
           ? ` · click a file · ↑↓ ${memFocus === "files" ? "pick file" : "scroll"} · ^Y copy · ^O next heading · ^R ${memRaw ? "reader" : "raw"} · drag to select`
           : view === "prompts"
-          ? " · Enter apply → Claude · Esc clear filters · type a task · ^R codex picks · ←→ category · ^O core · ^Y copy"
+          ? " · Enter draft proposal · Esc clear filters · type a task · ^R codex picks · ←→ category · ^O core · ^Y copy"
           : view === "home"
           ? " · ↑↓/Tab open calls · 1-3 ask · ^C quit"
           : view === "chat"
           ? size.cols < 80
             ? ` · Tab · ↑↓${followups.length ? " · 1-3" : ""} · Esc home`
-            : ` · ${chatSolo ? "SOLO · " : ""}^N ${chatSolo ? "show notes" : "solo"} · ↑↓ scroll${followups.length ? " · 1-3 follow-up" : ""} · @claude <text> → Claude · Esc home`
+            : ` · ${chatSolo ? "SOLO · " : ""}^N ${chatSolo ? "show notes" : "solo"} · ↑↓ scroll${followups.length ? " · 1-3 follow-up" : ""} · ${s.agent === 'pi' ? 'read-only' : '@claude <text> → Claude'} · Esc home`
           : size.cols < 80
             ? " · Tab · ↑↓ · ^F · Esc home"
             : wide

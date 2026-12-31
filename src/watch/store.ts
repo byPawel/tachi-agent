@@ -25,7 +25,7 @@ export interface Card {
   status: CardStatus;
   ts: number;
   depth: number;
-  source: "claude" | "tachibot" | "watch";
+  source: WatchEvent["source"] | "watch";
   input?: string;
   output?: string;
   /** Multi-line output for the card body / expanded view. */
@@ -103,7 +103,7 @@ export function applyEvent(state: CardState, e: WatchEvent, max = 200): CardStat
     case "prompt":
       return add({ ...base, key: nextKey("p"), type: "prompt", title: "you", status: "info", output: e.text });
     case "text":
-      return add({ ...base, key: nextKey("c"), type: "say", title: "claude", status: "info", output: e.text });
+      return add({ ...base, key: nextKey("c"), type: "say", title: e.source, status: "info", output: e.outputFull ?? e.text });
     case "tool":
       return add({
         ...base, key: e.id ?? nextKey("t"), type: "tool", status: "running", input: e.input, inputFull: e.inputFull, via: e.via, tool: e.tool,
@@ -151,6 +151,7 @@ export function applyEvent(state: CardState, e: WatchEvent, max = 200): CardStat
     case "model":
     case "model-error":
     case "fallback": {
+      if (e.source === 'pi' && e.kind === 'model-error') return add({ ...base, key: nextKey('e'), type: 'say', title: 'Pi error', status: 'error', output: e.text });
       const status: CardStatus = e.kind === "model" ? "ok" : e.kind === "model-error" ? "error" : "fallback";
       const key = resolve(e.id);
       const target = key ? cards.find((c) => c.key === key) : undefined;

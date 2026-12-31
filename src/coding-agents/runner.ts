@@ -177,6 +177,8 @@ export function buildCodingAgentCommand(args: RunCodingAgentArgs & { cwd: string
       "--json",
       "--color", "never",
       "--sandbox", mode === "write" ? "workspace-write" : "read-only",
+      // Read-only runs are safe outside a git repo; writes keep the check, git is their undo.
+      ...(mode === "write" ? [] : ["--skip-git-repo-check"]),
       "-C", args.cwd,
     ];
     if (args.model?.trim()) argv.push("-m", args.model.trim());

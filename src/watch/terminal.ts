@@ -30,6 +30,8 @@
 type Env = Record<string, string | undefined>;
 
 export interface WatchLaunch {
+  agent?: 'pi' | 'claude';
+  sessionFile?: string;
   /** Claude Code session to follow (CLAUDE_CODE_SESSION_ID of the launching shell). */
   session: string;
   /** Project dir Claude runs in (selects the transcript folder). */
@@ -52,6 +54,10 @@ export function shellQuote(a: string): string {
 /** argv for the watcher process itself. */
 export function watchArgv(nodePath: string, cliPath: string, l: WatchLaunch): string[] {
   const argv = [nodePath, cliPath, "watch", "--session", l.session, "--cwd", l.cwd];
+  if (l.agent === 'pi') {
+    if (!l.sessionFile) throw Error('Missing Pi session file');
+    return [...argv, '--agent', 'pi', '--session-file', l.sessionFile];
+  }
   if (l.target) argv.push("--target", l.target);
   if (l.claudePid) argv.push("--claude-pid", String(l.claudePid));
   return argv;
@@ -130,13 +136,17 @@ export function herdrPaneId(stdout: string): string | undefined {
 }
 
 export type OpenPlan =
-  | { kind: "cmux" | "tmux" | "zellij" | "wezterm" | "kitty" | "ghostty" | "iterm"; command: Command }
+  | { kind: "orca" | "cmux" | "tmux" | "zellij" | "wezterm" | "kitty" | "ghostty" | "iterm"; command: Command }
   | { kind: "herdr"; split: Command; run: (pane: string) => Command }
   | { kind: "herdr-app"; list: Command; terminal: string; split: (pane: string) => Command }
   | { kind: "manual"; shell: string; hint?: string };
 
 export function buildOpenCommand(argv: string[], env: Env, host: Host = {}): OpenPlan {
   const shell = argv.map(shellQuote).join(" ");
+  if (env.ORCA_TERMINAL_HANDLE) {
+    const cmd = env.ORCA_CLI_BIN_DIR ? `${env.ORCA_CLI_BIN_DIR}/orca` : host.platform === 'darwin' ? '/Applications/Orca.app/Contents/Resources/bin/orca' : 'orca';
+    return { kind: 'orca', command: { cmd, args: ['terminal', 'split', '--terminal', env.ORCA_TERMINAL_HANDLE, '--direction', 'vertical', '--command', shell] } };
+  }
   const cwdOf = () => argv[argv.indexOf("--cwd") + 1] ?? ".";
   if (env.HERDR_ENV === "1" && env.HERDR_PANE_ID) {
     return {

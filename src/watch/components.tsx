@@ -10,9 +10,11 @@ import { Box, Text } from "ink";
 /** One palette for the whole pane: each view has its own accent. */
 export const THEME = {
   calls: "#7ee787",
+  pi: "#56d4dd",
   chat: "#79c0ff",
   prompts: "#d2a8ff",
   memory: "#e3b341",
+  plan: "#56d4dd",
   you: "#f0f6fc",
   watcher: "#79c0ff",
   note: "#e3b341",
@@ -24,10 +26,10 @@ export const THEME = {
   tagBg: "#1f2937",
 } as const;
 
-export type View = "home" | "calls" | "chat" | "prompts" | "memory";
+export type View = "home" | "calls" | "pi" | "chat" | "prompts" | "memory" | "plan";
 
 /** Tabs: the active view is a solid block in its accent color, the other is dim. */
-export function TabBar({ view, calls, chat, prompts, memory, busy }: { view: View; calls: number; chat: number; prompts?: number; memory?: number; busy?: boolean }) {
+export function TabBar({ view, calls, pi, chat, prompts, memory, busy }: { view: View; calls: number; pi?: number; chat: number; prompts?: number; memory?: number; busy?: boolean }) {
   const tab = (v: Exclude<View, "home">, label: string, n: number | string) =>
     view === v ? (
       <Text backgroundColor={THEME[v]} color="#0d1117" bold>{` ${label} ${n} `}</Text>
@@ -40,8 +42,11 @@ export function TabBar({ view, calls, chat, prompts, memory, busy }: { view: Vie
         {view === "home" ? <Text backgroundColor={THEME.watcher} color="#0d1117" bold>{" HOME "}</Text> : <Text dimColor>{" HOME "}</Text>}
         <Text> </Text>
         {tab("calls", "CALLS", calls)}
+        {pi !== undefined && <Text> {tab('pi', 'PI WATCH', pi)}</Text>}
         <Text> </Text>
         {tab("chat", "CHAT", chat)}
+        <Text> </Text>
+        {tab("plan", "PLAN", "")}
         <Text> </Text>
         {tab("prompts", "PROMPTS", prompts ?? "")}
         <Text> </Text>
@@ -54,8 +59,9 @@ export function TabBar({ view, calls, chat, prompts, memory, busy }: { view: Vie
 }
 
 /** The 1-based column span of each tab as TabBar draws it — for mouse clicks. */
-export function tabSpans(calls: number, chat: number, prompts?: number, memory?: number): Array<{ view: View; from: number; to: number }> {
-  const parts: Array<[View, string]> = [["home", " HOME "], ["calls", ` CALLS ${calls} `], ["chat", ` CHAT ${chat} `], ["prompts", ` PROMPTS ${prompts ?? ""} `], ["memory", ` MEMORY ${memory ?? ""} `]];
+export function tabSpans(calls: number, chat: number, prompts?: number, memory?: number, pi?: number): Array<{ view: View; from: number; to: number }> {
+  const parts: Array<[View, string]> = [["home", " HOME "], ["calls", ` CALLS ${calls} `], ["chat", ` CHAT ${chat} `], ["plan", " PLAN  "], ["prompts", ` PROMPTS ${prompts ?? ""} `], ["memory", ` MEMORY ${memory ?? ""} `]];
+  if (pi !== undefined) parts.splice(2, 0, ['pi', ` PI WATCH ${pi} `]);
   const out: Array<{ view: View; from: number; to: number }> = [];
   let x = 1;
   for (const [view, text] of parts) {

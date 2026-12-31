@@ -3,8 +3,14 @@
  * bytes. Each case asserts what the footer (the active tab) and the screen show.
  */
 import { EventEmitter } from "node:events";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as plan from "../plan.js";
+import { render } from "ink";
+import { useState } from "react";
 import { renderWatchUi } from "../ui.js";
+import type { Card } from '../store.js';
+
+vi.setConfig({ testTimeout: 30_000 }); // many panes per test, and a busy machine
 
 const TAB = "\t";
 const SHIFT_TAB = "\x1b[Z";
@@ -18,7 +24,7 @@ function state() {
       { key: "c1", type: "tool", via: "tachibot", tool: "grok_search", title: "tachibot · grok_search", source: "claude", depth: 0, status: "ok", ts: now - 60_000, ms: 1000, input: "alpha query", full: "alpha answer" },
       { key: "c2", type: "tool", via: "tachibot", tool: "kimi_thinking", title: "tachibot · kimi_thinking", source: "claude", depth: 0, status: "ok", ts: now - 30_000, ms: 2000, input: "beta problem", full: "beta answer" },
       { key: "a1", type: "answer", source: "watch", depth: 0, ts: now - 20_000, status: "info", title: "watch", input: "why beta?", output: "because beta" },
-    ],
+    ] as Card[],
     startedAt: now, untilReview: 3, session: "18d7a7df-test", cwd: "/tmp", brain: "codex", tachibot: "connected", memory: "1 files",
     reviewing: false, thinking: false, configFrom: [], layout: "stack", prompts: [], labels: {}, memoryList: [], dokoroSearch: false, mouse: false,
   };
@@ -33,31 +39,96 @@ async function runWith(s: ReturnType<typeof state>, keys: string[], cols = 100, 
   const controller = {
     getState: () => s, subscribe: () => () => {},
     handleLine: (l: string) => { lines.push(l); return true; },
+    ask: (q: string, key?: string, excerpt?: string) => { lines.push(q, excerpt ?? key ?? ''); },
     send() {}, cancelProposal() {}, loadTechniques: async () => {}, recommendTechniques: async () => {}, proposeTechnique() {},
   };
   const out = new EventEmitter() as EventEmitter & { columns: number; rows: number; isTTY: boolean; last: string; write: (s: string) => boolean };
-  Object.assign(out, { columns: cols, rows, isTTY: true, last: "", write(t: string) { this.last = t; return true; } });
+  Object.assign(out, { columns: cols, rows, isTTY: true, last: "", write(t: string) { this.last = t; writes++; return true; } });
+  // a key is handled once the pane stops drawing, however slow the machine is
+  let writes = 0;
+  const settled = async (quiet: number) => {
+    for (let i = 0, seen = -1; i < 40 && seen !== writes; i++) {
+      seen = writes;
+      await new Promise((r) => setTimeout(r, quiet));
+    }
+  };
   const stdin = new EventEmitter();
   const q: string[] = [];
   Object.assign(stdin, { isTTY: true, setRawMode() {}, setEncoding() {}, ref() {}, unref() {}, read: () => q.shift() ?? null, resume() {}, pause() {} });
-  void renderWatchUi(controller as never, { stdout: out as never, stdin: stdin as never, debug: true, patchConsole: false, exitOnCtrlC: false });
-  await new Promise((r) => setTimeout(r, 60));
+  const closed = renderWatchUi(controller as never, { stdout: out as never, stdin: stdin as never, debug: true, patchConsole: false, exitOnCtrlC: false });
+  await vi.waitFor(() => expect(writes).toBeGreaterThan(0), { timeout: 10_000 });
+  await settled(60);
   for (const k of keys) {
     q.push(k);
     stdin.emit("readable");
-    await new Promise((r) => setTimeout(r, 25));
+    await settled(25);
   }
-  await new Promise((r) => setTimeout(r, 80));
+  await settled(80);
   (run as unknown as { lines: string[] }).lines = lines;
-  return out.last.replace(/\x1b\[[0-9;]*m|\x1b\]8;;[^\x07]*\x07/g, "");
+  const frame = out.last;
+  // close the pane (Ink hands back the instance of this stdout), or it would keep rendering
+  // after the test took its mocks away
+  render(null, { stdout: out as never }).unmount();
+  await closed;
+  return frame.replace(/\x1b\[[0-9;]*m|\x1b\]8;;[^\x07]*\x07/g, "");
 }
 const footer = (frame: string) => frame.trimEnd().split("\n").pop()!.trim().split(" ")[0];
+
+describe('Pi Watch learning feed', () => {
+  function session() {
+    const s = { ...state(), agent: 'pi' };
+    for (const card of s.cards) if (card.type === 'tool') card.source = 'pi';
+    s.cards.push({ ...s.cards[0], key: 'pi-bash', via: undefined, source: 'pi', title: 'bash', tool: 'bash', input: 'pwd', full: 'pi-output-only', ts: Date.now() });
+    return s;
+  }
+  it('separates native tools from TachiBot, with independent search and tab counts', async () => {
+    const s = session();
+    const first = await runWith(s, []);
+    expect(first).toContain('CALLS 2');
+    expect(first).toContain('PI WATCH 1');
+    expect(first).not.toContain('pi-output-only');
+    const pi = await runWith(s, [CTRL_F, 'beta', '\r', TAB]);
+    expect(pi).toContain('pi-output-only');
+    expect(pi).toContain('Explain ^L');
+    expect(pi).not.toContain('beta answer');
+    expect(footer(await runWith(s, [TAB, TAB]))).toBe('chat');
+    expect(await run([TAB])).not.toContain('PI WATCH');
+  });
+  it('browses earlier Pi questions and folds details in a stacked pane', async () => {
+    const s = session();
+    const t = s.cards.at(-1)!.ts;
+    s.cards.push({ ...s.cards.at(-1)!, key: 'pi-old', title: 'read', tool: 'read', input: 'older-file', full: 'older-result', ts: t-5000 });
+    Object.assign(s, {prompts: [{ts:t-6000,text:'Older request'}, {ts:t-1000,text:'Latest request'}]});
+    const click = (row:number) => `\x1b[<0;4;${row}M`;
+    const frame = await runWith(s, [TAB], 80, 24);
+    expect(frame).toContain('2/2 calls');
+    expect(frame).toContain('older-file');
+    expect(frame).not.toContain('model trace off');
+    const closed = await runWith(s, [TAB, click(4)], 80, 24);
+    expect(closed).toContain('▸ Details');
+    expect(closed).not.toContain('pi-output-only');
+    const old = await runWith(s, [TAB, click(4), click(5)], 80, 24);
+    expect(old).toContain('1/2 calls');
+    expect(old).toContain('Older request');
+    expect(old).toContain('older-result');
+    expect(await runWith(s, [TAB, '\x1b[<64;4;5M'], 80, 24)).toContain('older-result');
+    expect(await runWith(s, [TAB, '\r'], 80, 24)).toContain('▸ Details');
+  });
+  it('opens by mouse and asks the reviewer about exactly the selected tool', async () => {
+    const click = (x:number,y:number) => `\x1b[<0;${x};${y}M`;
+    const s = session();
+    const frame = await runWith(s, [click(20,3),click(4,2)]);
+    expect(footer(frame)).toBe('chat');
+    expect((run as unknown as {lines:string[]}).lines).toEqual([expect.stringContaining('Explain this Pi bash'), 'pi-bash']);
+    expect(footer(await runWith(s, [TAB, '\x0c']))).toBe('chat');
+  });
+});
 
 describe("key routing", () => {
   it("Tab rings forward and Shift+Tab back", async () => {
     expect(footer(await run([TAB]))).toBe("calls");
-    expect(footer(await run([TAB, TAB, TAB, TAB]))).toBe("memory");
-    expect(footer(await run([TAB, TAB, TAB, TAB, TAB]))).toBe("home");
+    expect(footer(await run([TAB, TAB, TAB, TAB, TAB]))).toBe("memory");
+    expect(footer(await run([TAB, TAB, TAB, TAB, TAB, TAB]))).toBe("home");
     expect(footer(await run([SHIFT_TAB]))).toBe("memory");
     expect(footer(await run([TAB, TAB, SHIFT_TAB]))).toBe("calls");
   });
@@ -97,6 +168,104 @@ describe("key routing", () => {
     expect(footer(frame)).toBe("chat");
     expect(frame).not.toContain("KEYS ·");
     expect(frame).toContain("g?G");
+  });
+});
+
+describe("PLAN accordion", () => {
+  it("clicks a task and the whole-plan header in the real pane", async () => {
+    const mock = vi.spyOn(plan, 'usePlan').mockImplementation(() => {
+      const [opened, setOpened] = useState(new Set<string>());
+      const [offset, setOffset] = useState(0);
+      return { snapshot: { label: 'SP', activity: 'Claude working', rows: [['done', 'first step', '1. Prepare'], ['active', 'second step', '2. Build']] }, opened, setOpened, offset, setOffset };
+    });
+    try {
+      const open = [TAB, TAB, TAB];
+      const frame = await run(open);
+      expect(footer(frame)).toBe('plan');
+      expect(frame).toContain('Claude working');
+      const y = frame.split('\n').findIndex(line => line.includes('Expand all')) + 1;
+      expect(y).toBeGreaterThan(0);
+      const click = (row: number) => `\x1b[<0;4;${row}M`;
+      const one = await run([...open, click(y + 1)]);
+      expect(one).toContain('first step');
+      expect(one).not.toContain('second step');
+      const all = await run([...open, click(y)]);
+      expect(all).toContain('second step');
+      expect(all).toContain('Collapse all');
+      expect(await run([...open, click(y), click(y)])).not.toContain('first step');
+      const ask = `\x1b[<0;7;${y + 2}M`;
+      expect(footer(await run([...open, ask, 'why?', '\r']))).toBe('chat');
+      const sent = () => (run as unknown as { lines: string[] }).lines;
+      expect(sent()).toEqual(['why?', 'SP · 2. Build\n[active] second step']);
+      await run([...open, click(y + 1), click(y + 2), 'how?', '\r']);
+      expect(sent()).toEqual(['how?', 'SP · 1. Prepare\n[done] first step']);
+      const openCol = frame.split('\n')[y - 1].indexOf('Open') + 1;
+      const filtered = await run([...open, `\x1b[<0;${openCol};${y}M`]);
+      expect(filtered).not.toContain('1. Prepare');
+      expect(filtered).toContain('2. Build');
+    } finally { mock.mockRestore(); }
+  });
+
+  it("does not present a plan nobody is working on as current", async () => {
+    const mock = vi.spyOn(plan, 'usePlan').mockImplementation(() => {
+      const [opened, setOpened] = useState(new Set<string>());
+      const [offset, setOffset] = useState(0);
+      return { snapshot: { label: 'SP latest', title: 'mini agents', visible: false, activity: 'Preview', rows: [['todo', 'first step', '1. Format']] }, opened, setOpened, offset, setOffset };
+    });
+    try {
+      const open = [TAB, TAB, TAB];
+      const idle = await run(open);
+      expect(idle).toContain('No plan in progress');
+      expect(idle).not.toContain('mini agents');
+      expect(idle).not.toContain('1. Format');
+      const shown = await run([...open, '\r']);
+      expect(shown).toContain('mini agents (not in progress)');
+      expect(shown).toContain('1. Format');
+      const rows = shown.split('\n');
+      const y = rows.findIndex(line => line.trimEnd().endsWith(' Hide')) + 1;
+      const click = `\x1b[<0;${rows[y - 1].indexOf('Hide') + 1};${y}M`;
+      expect(await run([...open, '\r', click])).not.toContain('mini agents');
+    } finally { mock.mockRestore(); }
+  });
+
+  it("opens on PLAN when asked to, and Clear clears a finished plan for this session", async () => {
+    const mock = vi.spyOn(plan, 'usePlan').mockImplementation(() => {
+      const [opened, setOpened] = useState(new Set<string>());
+      const [offset, setOffset] = useState(0);
+      return { snapshot: { label: 'SP', rows: [['done', 'only step', '1. Ship']] }, opened, setOpened, offset, setOffset };
+    });
+    let works = true;
+    const clear = vi.spyOn(plan, 'clearFinished').mockImplementation((_cwd, _session, done) => done(works));
+    try {
+      const s = { ...state(), startPlan: true };
+      const frame = await runWith(s, []);
+      expect(footer(frame)).toBe('plan');
+      const rows = frame.split('\n');
+      const y = rows.findIndex(line => line.includes(' Clear ')) + 1;
+      expect(y).toBeGreaterThan(0);
+      const click = `\x1b[<0;${rows[y - 1].indexOf('Clear') + 1};${y}M`;
+      expect(await runWith(s, [click])).toContain('Cleared from Watch');
+      expect(clear).toHaveBeenCalledWith('/tmp', '18d7a7df-test', expect.any(Function));
+      works = false;
+      expect(await runWith(s, [click])).toContain('Could not clear');
+    } finally { mock.mockRestore(); clear.mockRestore(); }
+  });
+
+  it("clearFinished runs the HUD's clear for the session and reports its exit code", async () => {
+    const fs = await import("node:fs");
+    const dir = fs.mkdtempSync("/tmp/tw-clear-");
+    const python = (code: number) => fs.writeFileSync(`${dir}/python3`, `#!/bin/sh\nprintf '%s\\n' "$@" > '${dir}/args'\nexit ${code}\n`, { mode: 0o755 });
+    vi.stubEnv("PATH", `${dir}:${process.env.PATH}`);
+    try {
+      const cleared = () => new Promise<boolean>(resolve => plan.clearFinished(dir, "s-1", resolve));
+      python(0);
+      expect(await cleared()).toBe(true);
+      const args = fs.readFileSync(`${dir}/args`, "utf8").trim().split("\n");
+      expect(args[0]).toMatch(/\.claude\/plan_hud\.py$/);
+      expect(args.slice(1)).toEqual(["clear", "--session", "s-1"]);
+      python(1);
+      expect(await cleared()).toBe(false);
+    } finally { vi.unstubAllEnvs(); fs.rmSync(dir, { recursive: true, force: true }); }
   });
 });
 
