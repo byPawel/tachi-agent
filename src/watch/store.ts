@@ -12,7 +12,7 @@
 import type { WatchEvent } from "./events.js";
 
 export type CardType = "prompt" | "say" | "tool" | "span" | "thought" | "note" | "answer" | "status";
-export type CardStatus = "running" | "ok" | "error" | "fallback" | "info";
+export type CardStatus = "running" | "ok" | "error" | "stopped" | "fallback" | "info";
 
 export interface Card {
   /** tokens this call (a model span) spent, summed over its usage reports */
@@ -114,6 +114,11 @@ export function applyEvent(state: CardState, e: WatchEvent, max = 200): CardStat
       if (!card) return state;
       return { cards: patchCard(cards, card.key, { status: "running", taskId: e.taskId }) ?? cards, alias };
     }
+    case "tool-stopped": {
+      const card = e.id ? cards.find((c) => c.key === e.id) : undefined;
+      if (!card) return state;
+      return { cards: patchCard(cards, card.key, { status: "stopped", output: e.output, full: e.outputFull, ms: e.ts - card.ts }) ?? cards, alias };
+    }
     case "tool-ok":
     case "tool-error": {
       // tachibot returns provider failures as text ("[Grok timeout: …]", "[Jev error: …]") — those are errors, not ok
@@ -159,7 +164,7 @@ export function applyEvent(state: CardState, e: WatchEvent, max = 200): CardStat
       if (e.kind === "fallback") patch.cite = /answered by (\S+)/.exec(e.text)?.[1];
       if (target?.via === "tachibot") {
         // aliased tool span: the transcript owns the output; only surface trouble
-        if (status === "ok") return state;
+        if (status === "ok" || target.status === "stopped") return state;
         return { cards: patchCard(cards, target.key, { status, cite: patch.cite ?? target.cite }) ?? cards, alias };
       }
       if (e.output !== undefined) patch.output = e.output;

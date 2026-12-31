@@ -5,6 +5,7 @@ import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { parsePiEntry, piSession } from "../pi.js";
 import { openWatchSplit, parseWatchArgs, WatchController } from "../watch.js";
 import { DEFAULT_CONFIG } from "../config.js";
+import { saveCards } from "../persist.js";
 import { buildOpenCommand, watchArgv } from "../terminal.js";
 import { tailTranscript } from "../sources.js";
 import { applyEvent, EMPTY } from "../store.js";
@@ -246,4 +247,16 @@ it("carries --plan into the split it opens and into the pane's state", async () 
   expect(readFileSync(log, "utf8")).not.toContain("--plan");
   const c = new WatchController({ ...args, session: header.id, cwd: dir }, DEFAULT_CONFIG);
   expect(c.getState().startPlan).toBe(true);
+});
+
+it("saves Pi cards under their own key, never over a Claude session's", async () => {
+  writeFileSync(file, JSON.stringify(header) + "\n");
+  const save = vi.mocked(saveCards);
+  const savedAs = async (extra: object) => {
+    save.mockClear();
+    await new WatchController({ open: false, session: header.id, cwd: dir, ...extra }, DEFAULT_CONFIG).stop();
+    return save.mock.calls.map(([key]) => key);
+  };
+  expect(await savedAs({ agent: "pi", sessionFile: file })).toEqual(["pi-pi-test"]);
+  expect(await savedAs({})).toEqual(["pi-test"]);
 });

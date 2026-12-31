@@ -18,6 +18,7 @@ export type WatchKind =
   | "tool-ok"     // a Claude tool call returned
   | "tool-bg"     // a slow call was moved to the background; its result comes later by task id
   | "tool-error"  // a Claude tool call failed
+  | "tool-stopped" // the user interrupted a running call; not a failure
   | "span"        // tachibot tool/model call started
   | "model"       // tachibot call finished
   | "model-error" // tachibot call failed
@@ -173,7 +174,7 @@ export function toolLabel(name: string): string {
 /** One transcript JSONL entry → zero or more watch events. Unknown shapes → []. */
 export function parseClaudeEntry(entry: unknown, now: number = Date.now()): WatchEvent[] {
   if (!entry || typeof entry !== "object") return [];
-  const e = entry as { type?: string; operation?: string; content?: unknown; timestamp?: string; message?: { content?: unknown } };
+  const e = entry as { type?: string; operation?: string; content?: unknown; timestamp?: string; toolCallEnded?: string; message?: { content?: unknown } };
   const ts = e.timestamp ? Date.parse(e.timestamp) || now : now;
   const content = e.message?.content;
   const out: WatchEvent[] = [];
@@ -206,6 +207,12 @@ export function parseClaudeEntry(entry: unknown, now: number = Date.now()): Watc
         const bg = /moved to the background as task (\w+)/.exec(raw);
         if (bg && typeof b.tool_use_id === "string") {
           out.push({ source: "claude", kind: "tool-bg", text: `background task ${bg[1]}`, ts, id: b.tool_use_id, taskId: bg[1] });
+          continue;
+        }
+        if (b.is_error === true && e.toolCallEnded === "stopped_during_run") {
+          // the raw text is Claude Code telling the model to stop and wait: nothing the user needs to read
+          const note = "Stopped while running, so there is no result. It may have done part of its work.";
+          out.push({ source: "claude", kind: "tool-stopped", text: note, ts, id: typeof b.tool_use_id === "string" ? b.tool_use_id : undefined, output: note, outputFull: note });
           continue;
         }
         const output = clip(raw);

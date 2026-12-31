@@ -269,8 +269,11 @@ export function councilPhases(calls: Array<{ tool: string; status: string; ts: n
   if (!end) return [];
   const window = calls.filter((c) => c.ts <= end.ts && end.ts - c.ts <= COUNCIL_WINDOW_MS);
   const phases = PHASES.map((p) => {
-    const hits = window.filter((c) => p.tools.test(name(c)));
-    if (!hits.length) return undefined;
+    const all = window.filter((c) => p.tools.test(name(c)));
+    if (!all.length) return undefined;
+    // an interrupted call says nothing about the phase, unless it is all the phase has
+    const hits = all.filter((c) => c.status !== "stopped");
+    if (!hits.length) return { label: p.label, status: "stopped" };
     const status = hits.some((c) => c.status === "running") ? "running"
       : hits.some((c) => c.status === "error") ? "error"
       : hits.some((c) => c.status === "fallback") ? "fallback" : "ok";
@@ -394,8 +397,8 @@ export function councilPanel(calls: CouncilCall[], judge: CouncilCall, width: nu
 
   // phase boxes
   const phaseBox = (p: { label: string; status: string }, i: number) => {
-    const color = p.status === "ok" ? C.ok : p.status === "running" ? C.blue : p.status === "error" ? C.err : C.warn;
-    const mark = p.status === "ok" ? "✓" : p.status === "running" ? "⠼" : p.status === "error" ? "✗" : "↳";
+    const color = p.status === "ok" ? C.ok : p.status === "running" ? C.blue : p.status === "error" ? C.err : p.status === "stopped" ? C.muted : C.warn;
+    const mark = p.status === "ok" ? "✓" : p.status === "running" ? "⠼" : p.status === "error" ? "✗" : p.status === "stopped" ? "■" : "↳";
     const n = window.filter((c) => PHASES.find((ph) => ph.label === p.label)!.tools.test(name(c))).length;
     return (bw: number) => boxLines(`${"①②③④⑤"[i]} ${p.label} ${mark}`, [C.muted(`${n} call${n === 1 ? "" : "s"}`)], bw, color);
   };

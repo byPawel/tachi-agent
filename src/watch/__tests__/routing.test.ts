@@ -317,6 +317,18 @@ describe("card tabs", () => {
   });
 });
 
+describe("a stopped call", () => {
+  it("reads as stopped, not as an error", async () => {
+    const s = state();
+    Object.assign(s.cards[1], { status: "stopped", full: "Stopped while running, so there is no result." });
+    const frame = await runWith(s, [TAB]);
+    expect(frame).toMatch(/■ .*kimi_thinking/);
+    expect(frame).toContain(" stopped ");
+    expect(frame).toContain("so there is no result");
+    expect(frame).not.toContain("✗ tachibot");
+  });
+});
+
 describe("models carousel", () => {
   it("MODELS shows one juror answer at a time; ] flips to the next", async () => {
     const now = Date.now();

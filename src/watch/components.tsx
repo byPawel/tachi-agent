@@ -186,6 +186,7 @@ export const STEP_STYLE: Record<string, { fg: string; bg: string; mark: string }
   running: { fg: "#e3b341", bg: "#2a1f0a", mark: "⠋" },
   fallback: { fg: "#e3b341", bg: "#2a1f0a", mark: "↳" },
   error: { fg: "#ff7b72", bg: "#3a1418", mark: "✗" },
+  stopped: { fg: "#8b949e", bg: "#1f2937", mark: "■" },
   info: { fg: "#c9d1d9", bg: "#1f2937", mark: "·" },
 };
 

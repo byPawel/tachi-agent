@@ -27,7 +27,7 @@ import type { Card } from "./store.js";
 import type { WatchController, WatchState } from "./watch.js";
 
 function cardColor(status: Card["status"]): string {
-  return status === "error" ? "#ff7b72" : status === "fallback" || status === "running" ? "#e3b341" : "#7ee787";
+  return status === "error" ? "#ff7b72" : status === "stopped" ? "#8b949e" : status === "fallback" || status === "running" ? "#e3b341" : "#7ee787";
 }
 
 /** The selected row's background — the whole row, not just its text. */
@@ -38,6 +38,7 @@ const ICON: Record<Card["status"], { icon: string; color: string }> = {
   running: { icon: "◌", color: "#e3b341" },
   ok: { icon: "✓", color: "#7ee787" },
   error: { icon: "✗", color: "#ff7b72" },
+  stopped: { icon: "■", color: "#8b949e" },
   fallback: { icon: "↳", color: "#e3b341" },
   info: { icon: "·", color: "#8b949e" },
 };
@@ -441,7 +442,7 @@ function detailLines(it: Item, width: number, reviewing: boolean, expanded = fal
   // planner_maker (as designed): the step block heads the card, above its input
   // registered tool views: their headline block goes above INPUT (the planner's step block)
   const ctx = { tool: c.title.replace(/^tachibot · /, ""), output: visibleOf(c.fullAnsi ?? c.full ?? c.output ?? ""), width };
-  const views = c.status === "error" || c.status === "running" ? [] : renderersFor(c.title);
+  const views = c.status === "error" || c.status === "stopped" || c.status === "running" ? [] : renderersFor(c.title);
   for (const l of views.flatMap((v) => v.top?.(ctx) ?? [])) lines.push({ text: l, ansi: true });
 
   section("INPUT", "#79c0ff");
@@ -453,10 +454,10 @@ function detailLines(it: Item, width: number, reviewing: boolean, expanded = fal
   }
   lines.push({ text: "" });
 
-  section(c.status === "running" ? "OUTPUT  (running…)" : "OUTPUT", c.status === "error" ? "#ff7b72" : "#7ee787");
+  section(c.status === "running" ? "OUTPUT  (running…)" : "OUTPUT", c.status === "error" || c.status === "stopped" ? cardColor(c.status) : "#7ee787");
   const out = c.full ?? c.output ?? "";
   // the tool's own renderer first (bars, chips, badges), then the full output
-  const summary = c.status === "running" ? [] : toolCard(c.title, out, width);
+  const summary = c.status === "running" || c.status === "stopped" ? [] : toolCard(c.title, out, width);
   if (summary.length) {
     for (const l of summary) lines.push({ text: l, ansi: true });
     lines.push({ text: "" });
@@ -496,6 +497,8 @@ function detailLines(it: Item, width: number, reviewing: boolean, expanded = fal
     }
   } else if (out && c.status === "error") {
     push(out, { color: "#ff7b72" });
+  } else if (c.status === "stopped") {
+    push(out, { dim: true });
   } else if (out) {
     // plain-text titles ("TITLE" over "====") and "--- SECTION ---" become markdown headings
     const md = reflow(out)
@@ -783,7 +786,7 @@ function Row({ it, selected, reviewing, frame = 0, now = 0, inOpen = false, widt
           <Text> </Text>
           {c.status === "running"
             ? <Shimmer text={name} frame={frame} />
-            : <Text bold={selected} color={c.status === "error" ? "#ff7b72" : selected ? "#f0f6fc" : "#7ee787"}>{name}</Text>}
+            : <Text bold={selected} color={c.status === "error" ? "#ff7b72" : c.status === "stopped" ? "#8b949e" : selected ? "#f0f6fc" : "#7ee787"}>{name}</Text>}
           {tool ? <Text color={THEME.muted}>{" · "}<Text color="#a5d6ff">{tool}</Text></Text> : null}
           {hint ? <Text color={step ? THEME.prompts : THEME.muted}>{`  ${hint}`}</Text> : null}
         </Text>
@@ -967,7 +970,7 @@ function StartPage({ s, width, calls, height = 99 }: { s: WatchState; width: num
       </Box> : null}
       {showLegend ? <Box borderStyle="round" borderColor="#8b949e" borderDimColor paddingX={1} flexDirection="column" flexShrink={0}>
         <Text dimColor wrap="truncate-end"><Text bold color="#f0f6fc">Tab</Text> calls ⇄ chat  <Text bold color="#f0f6fc">^G</Text> home  <Text bold color="#f0f6fc">^B</Text> details  {s.agent === 'pi' ? 'read-only' : '^S send · @claude text → Claude'}</Text>
-        <Text dimColor wrap="truncate-end"><Text color="#7ee787">✓</Text> ok  <Text color="#ff7b72">✗</Text> error  <Text color="#e3b341">↳</Text> fell back  <Text color="#e3b341">●</Text> brain notes  <Text color="#56d364">◆</Text> model calls</Text>
+        <Text dimColor wrap="truncate-end"><Text color="#7ee787">✓</Text> ok  <Text color="#ff7b72">✗</Text> error  <Text color="#8b949e">■</Text> stopped  <Text color="#e3b341">↳</Text> fell back  <Text color="#e3b341">●</Text> brain notes  <Text color="#56d364">◆</Text> model calls</Text>
       </Box> : null}
     </Box>
   );
@@ -1532,7 +1535,7 @@ function App({ controller }: { controller: WatchController }) {
       if ((c.ms ?? 0) < 60_000) continue;
       const took = `${Math.floor((c.ms ?? 0) / 60_000)}m${String(Math.round(((c.ms ?? 0) % 60_000) / 1000)).padStart(2, "0")}`;
       if (process.stdout.isTTY) process.stdout.write("\x07");
-      setToast({ text: `${c.status === "error" ? "✗" : "✓"} ${c.title.replace(/^tachibot · /, "")} finished · ${took}`, at: Date.now() });
+      setToast({ text: `${c.status === "error" || c.status === "stopped" ? ICON[c.status].icon : "✓"} ${c.title.replace(/^tachibot · /, "")} ${c.status === "stopped" ? "stopped" : "finished"} · ${took}`, at: Date.now() });
     }
   }, [s.cards]);
 
